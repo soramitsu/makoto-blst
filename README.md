@@ -17,6 +17,8 @@ only runtime library dependency is the Makoto SHA-256 implementation.
   `iroha_crypto` library selects the separate transcript for validator proofs
   of possession.
 
+- `bls_min_pk::verify_prefix(key, buffer, used, signature, dst, augmentation)` verifies the supplied signature over the initialized prefix of a bounded input buffer. It rejects a prefix beyond the buffer.
+
 The [implementation](src/bls_min_pk.mkt) uses 32-bit Montgomery digits for
 the base field, the quadratic/sextic/dodecic field tower, Jacobian point
 arithmetic, RFC 9380 SHA-256 XMD with simplified SWU and the G2 isogeny, and

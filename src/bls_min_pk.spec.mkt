@@ -18,3 +18,13 @@ pub fn verify(
     dst: &[u8],
     augmentation: &[u8],
 ) -> bool;
+
+/// Verify a signature over the initialized prefix of a bounded message buffer.
+pub fn verify_prefix(
+    key: &[u8; 48],
+    message: &[u8],
+    used: usize,
+    signature: &[u8; 96],
+    dst: &[u8],
+    augmentation: &[u8],
+) -> bool;

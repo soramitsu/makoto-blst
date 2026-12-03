@@ -1748,14 +1748,25 @@ fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
 }
 
 // RFC 9380 section 5.3.1 for two Fp2 elements, L=64 and a fixed 32-byte digest.
-fn expand(message: &[u8], dst: &[u8], augmentation: &[u8]) -> [u8; 256] {
+fn expand(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> [u8; 256] {
     let length = [dst.len() as u8];
     let mut ctx = sha2::new();
     let zero = [0u8; 64];
     let suffix = [1u8, 0, 0];
     sha2::update(&mut ctx, &zero);
     sha2::update(&mut ctx, &augmentation);
-    sha2::update(&mut ctx, &message);
+    if used == message.len() {
+        sha2::update(&mut ctx, &message);
+    } else {
+        let mut i: usize = 0;
+        while i < used
+            decreases used - i
+        {
+            let byte = [message[i]];
+            sha2::update(&mut ctx, &byte);
+            i += 1;
+        }
+    }
     sha2::update(&mut ctx, &suffix);
     sha2::update(&mut ctx, &dst);
     sha2::update(&mut ctx, &length);
@@ -1849,16 +1860,16 @@ fn map_g2(u: Fp2) -> Option<G2> {
     Some(G2 { x: f2_mul(f2_mul(xn, yd), common), y: f2_mul(f2_mul(yn, xd), z2), z: common })
 }
 
-fn hash_point(message: &[u8], dst: &[u8], augmentation: &[u8]) -> Option<G2> {
+fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> Option<G2> {
     let uniform = if dst.len() > 255 {
         let label = b"H2C-OVERSIZE-DST-";
         let mut ctx = sha2::new();
         sha2::update(&mut ctx, &label);
         sha2::update(&mut ctx, &dst);
         let short = sha2::finalize(&ctx);
-        expand(&message, &short, &augmentation)
+        expand(&message, used, &short, &augmentation)
     } else {
-        expand(&message, &dst, &augmentation)
+        expand(&message, used, &dst, &augmentation)
     };
     let u = Fp2 { a: field_from_wide(&uniform, 0), b: field_from_wide(&uniform, 64) };
     let v = Fp2 { a: field_from_wide(&uniform, 128), b: field_from_wide(&uniform, 192) };
@@ -2076,7 +2087,7 @@ pub fn verify_aggregate(
     };
     let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
     let empty = b"";
-    let h = match hash_point(&digest, &dst, &empty) {
+    let h = match hash_point(&digest, digest.len(), &dst, &empty) {
         Some(v) => v,
         None => {
             return false;
@@ -2092,6 +2103,20 @@ pub fn verify(
     dst: &[u8],
     augmentation: &[u8],
 ) -> bool {
+    verify_prefix(&key, &message, message.len(), &signature, &dst, &augmentation)
+}
+
+pub fn verify_prefix(
+    key: &[u8; 48],
+    message: &[u8],
+    used: usize,
+    signature: &[u8; 96],
+    dst: &[u8],
+    augmentation: &[u8],
+) -> bool {
+    if used > message.len() {
+        return false;
+    }
     let point = match decompress_key(&key, 0) {
         Some(v) => v,
         None => {
@@ -2104,7 +2129,7 @@ pub fn verify(
             return false;
         }
     };
-    let h = match hash_point(&message, &dst, &augmentation) {
+    let h = match hash_point(&message, used, &dst, &augmentation) {
         Some(v) => v,
         None => {
             return false;
@@ -2134,4 +2159,20 @@ fn malformed_or_empty_verification() {
     let repeated = verify_aggregate(&data, 0, &msg, &sig);
     let bad = verify(&data, &msg, &sig, &empty, &empty);
     assert !bad && !repeated;
+}
+
+#[test]
+fn hash_to_curve_consumes_only_the_initialized_prefix() {
+    let message = b"prefix";
+    let buffer = b"prefix trailing storage";
+    let dst = b"suite";
+    let aug = b"augmentation";
+    let direct = expand(&message, message.len(), &dst, &aug);
+    let bounded = expand(&buffer, message.len(), &dst, &aug);
+    let whole = expand(&buffer, buffer.len(), &dst, &aug);
+    assert direct == bounded && direct != whole;
+    let key = [0u8; 48];
+    let signature = [0u8; 96];
+    let rejected = verify_prefix(&key, &buffer, buffer.len() + 1, &signature, &dst, &aug);
+    assert !rejected;
 }
