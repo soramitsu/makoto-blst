@@ -1,0 +1,2137 @@
+// Public BLS12-381 arithmetic. Fp values use Montgomery radix 2^384,
+// with twelve little-endian 32-bit digits held in u64 for products and carries.
+type Fp = [u64; 12];
+#[derive(Copy)]
+struct Fp2 {
+    a: Fp,
+    b: Fp,
+}
+#[derive(Copy)]
+struct Fp6 {
+    a: Fp2,
+    b: Fp2,
+    c: Fp2,
+}
+#[derive(Copy)]
+struct Fp12 {
+    a: Fp6,
+    b: Fp6,
+}
+#[derive(Copy)]
+struct G1 {
+    x: Fp,
+    y: Fp,
+    z: Fp,
+}
+#[derive(Copy)]
+struct G2 {
+    x: Fp2,
+    y: Fp2,
+    z: Fp2,
+}
+
+const MASK: u64 = 0xffffffff;
+const BASE: u64 = 0x100000000;
+const ZERO: Fp = [0u64; 12];
+const MODULUS: Fp = [
+    0xffffaaab,
+    0xb9feffff,
+    0xb153ffff,
+    0x1eabfffe,
+    0xf6b0f624,
+    0x6730d2a0,
+    0xf38512bf,
+    0x64774b84,
+    0x434bacd7,
+    0x4b1ba7b6,
+    0x397fe69a,
+    0x1a0111ea,
+];
+const ONE: Fp = [
+    0x2fffd,
+    0x76090000,
+    0xc40c0002,
+    0xebf4000b,
+    0x53c758ba,
+    0x5f489857,
+    0x70525745,
+    0x77ce5853,
+    0xa256ec6d,
+    0x5c071a97,
+    0xfa80e493,
+    0x15f65ec3,
+];
+const R2: Fp = [
+    0x1c341746,
+    0xf4df1f34,
+    0x9d104f1,
+    0xa76e6a6,
+    0x4c95b6d5,
+    0x8de5476c,
+    0x939d83c0,
+    0x67eb88a9,
+    0xb519952d,
+    0x9a793e85,
+    0x92cae3aa,
+    0x11988fe5,
+];
+const HALF: Fp = [
+    0x15554,
+    0x18040000,
+    0x3ab00001,
+    0x85500005,
+    0x253c276f,
+    0x633cb57c,
+    0x31ebb502,
+    0x6e22d1ec,
+    0xf2d14ca2,
+    0xd3916126,
+    0x1a006596,
+    0x17fbb857,
+];
+const FOUR: Fp = [
+    0xcfff3,
+    0xaa270000,
+    0xfc34000a,
+    0x53cc0032,
+    0x6b0a807f,
+    0x478fe97a,
+    0xe6ba24d7,
+    0xb1d37ebe,
+    0xbf78ab2f,
+    0x8ec9733b,
+    0x3d83de7e,
+    0x9d64551,
+];
+const X_GEN: Fp = [
+    0xfd530c16,
+    0x5cb38790,
+    0x9976fff5,
+    0x7817fc67,
+    0x143ba1c1,
+    0x154f95c7,
+    0xf3d0e747,
+    0xf0ae6acd,
+    0x21dbf440,
+    0xedce6ecc,
+    0x9e0bfb75,
+    0x12017741,
+];
+const Y_GEN: Fp = [
+    0xce72271,
+    0xbaac93d5,
+    0x7918fd8e,
+    0x8c22631a,
+    0x570725ce,
+    0xdd595f13,
+    0x50405194,
+    0x51ac5829,
+    0xad0059c0,
+    0xe1c8c3f,
+    0x5008a26a,
+    0xbbc3efc,
+];
+const MONT_INV: u64 = 4294770685;
+const INVERSE: [u8; 48] = [
+    26,
+    1,
+    17,
+    234,
+    57,
+    127,
+    230,
+    154,
+    75,
+    27,
+    167,
+    182,
+    67,
+    75,
+    172,
+    215,
+    100,
+    119,
+    75,
+    132,
+    243,
+    133,
+    18,
+    191,
+    103,
+    48,
+    210,
+    160,
+    246,
+    176,
+    246,
+    36,
+    30,
+    171,
+    255,
+    254,
+    177,
+    83,
+    255,
+    255,
+    185,
+    254,
+    255,
+    255,
+    255,
+    255,
+    170,
+    169,
+];
+const ROOT: [u8; 48] = [
+    6,
+    128,
+    68,
+    122,
+    142,
+    95,
+    249,
+    166,
+    146,
+    198,
+    233,
+    237,
+    144,
+    210,
+    235,
+    53,
+    217,
+    29,
+    210,
+    225,
+    60,
+    225,
+    68,
+    175,
+    217,
+    204,
+    52,
+    168,
+    61,
+    172,
+    61,
+    137,
+    7,
+    170,
+    255,
+    255,
+    172,
+    84,
+    255,
+    255,
+    238,
+    127,
+    191,
+    255,
+    255,
+    255,
+    234,
+    171,
+];
+const ORDER: [u8; 32] = [
+    115,
+    237,
+    167,
+    83,
+    41,
+    157,
+    125,
+    72,
+    51,
+    57,
+    216,
+    8,
+    9,
+    161,
+    216,
+    5,
+    83,
+    189,
+    164,
+    2,
+    255,
+    254,
+    91,
+    254,
+    255,
+    255,
+    255,
+    255,
+    0,
+    0,
+    0,
+    1,
+];
+const FINAL_EXP: [u8; 540] = [
+    2,
+    238,
+    29,
+    181,
+    220,
+    200,
+    37,
+    183,
+    225,
+    189,
+    169,
+    192,
+    73,
+    106,
+    28,
+    10,
+    137,
+    238,
+    1,
+    147,
+    212,
+    151,
+    123,
+    63,
+    125,
+    69,
+    7,
+    208,
+    115,
+    99,
+    186,
+    161,
+    63,
+    141,
+    20,
+    169,
+    23,
+    132,
+    133,
+    23,
+    186,
+    220,
+    58,
+    67,
+    209,
+    7,
+    55,
+    118,
+    171,
+    53,
+    63,
+    44,
+    48,
+    105,
+    142,
+    140,
+    199,
+    222,
+    173,
+    169,
+    192,
+    170,
+    223,
+    245,
+    233,
+    207,
+    238,
+    154,
+    7,
+    78,
+    67,
+    185,
+    166,
+    96,
+    131,
+    92,
+    200,
+    114,
+    238,
+    131,
+    255,
+    58,
+    15,
+    15,
+    28,
+    10,
+    208,
+    214,
+    16,
+    111,
+    234,
+    244,
+    227,
+    71,
+    170,
+    104,
+    173,
+    73,
+    70,
+    111,
+    169,
+    39,
+    231,
+    187,
+    147,
+    117,
+    51,
+    24,
+    7,
+    160,
+    220,
+    226,
+    99,
+    13,
+    154,
+    164,
+    177,
+    19,
+    244,
+    20,
+    56,
+    107,
+    14,
+    136,
+    25,
+    50,
+    129,
+    72,
+    151,
+    142,
+    43,
+    13,
+    211,
+    144,
+    153,
+    184,
+    110,
+    26,
+    182,
+    86,
+    210,
+    103,
+    13,
+    147,
+    228,
+    215,
+    172,
+    221,
+    53,
+    13,
+    165,
+    53,
+    155,
+    199,
+    58,
+    182,
+    26,
+    12,
+    91,
+    242,
+    76,
+    55,
+    70,
+    147,
+    196,
+    159,
+    87,
+    11,
+    205,
+    43,
+    1,
+    243,
+    7,
+    127,
+    251,
+    16,
+    191,
+    36,
+    221,
+    228,
+    16,
+    100,
+    131,
+    127,
+    39,
+    97,
+    18,
+    18,
+    89,
+    107,
+    194,
+    147,
+    200,
+    212,
+    192,
+    31,
+    37,
+    17,
+    135,
+    144,
+    244,
+    104,
+    77,
+    11,
+    156,
+    64,
+    166,
+    142,
+    183,
+    75,
+    178,
+    42,
+    64,
+    238,
+    113,
+    105,
+    205,
+    193,
+    4,
+    18,
+    150,
+    83,
+    47,
+    239,
+    69,
+    159,
+    18,
+    67,
+    141,
+    252,
+    142,
+    40,
+    134,
+    239,
+    150,
+    94,
+    97,
+    164,
+    116,
+    197,
+    200,
+    91,
+    1,
+    41,
+    18,
+    122,
+    27,
+    90,
+    208,
+    70,
+    52,
+    52,
+    114,
+    69,
+    56,
+    65,
+    29,
+    22,
+    118,
+    165,
+    59,
+    90,
+    98,
+    235,
+    52,
+    192,
+    87,
+    57,
+    51,
+    79,
+    70,
+    192,
+    44,
+    63,
+    11,
+    208,
+    197,
+    93,
+    49,
+    9,
+    205,
+    21,
+    148,
+    141,
+    10,
+    31,
+    173,
+    32,
+    4,
+    76,
+    230,
+    173,
+    76,
+    107,
+    236,
+    62,
+    192,
+    62,
+    241,
+    149,
+    146,
+    0,
+    76,
+    237,
+    213,
+    86,
+    149,
+    44,
+    109,
+    136,
+    35,
+    177,
+    157,
+    173,
+    215,
+    194,
+    73,
+    131,
+    69,
+    198,
+    229,
+    48,
+    143,
+    28,
+    81,
+    18,
+    145,
+    9,
+    125,
+    182,
+    11,
+    23,
+    73,
+    191,
+    155,
+    113,
+    169,
+    249,
+    224,
+    16,
+    4,
+    24,
+    163,
+    239,
+    11,
+    198,
+    39,
+    117,
+    27,
+    189,
+    129,
+    54,
+    112,
+    102,
+    188,
+    166,
+    164,
+    193,
+    182,
+    220,
+    252,
+    92,
+    206,
+    183,
+    63,
+    197,
+    105,
+    71,
+    164,
+    3,
+    87,
+    125,
+    250,
+    158,
+    19,
+    194,
+    78,
+    168,
+    32,
+    176,
+    156,
+    29,
+    159,
+    124,
+    49,
+    117,
+    156,
+    54,
+    53,
+    222,
+    63,
+    122,
+    54,
+    57,
+    153,
+    23,
+    8,
+    232,
+    138,
+    220,
+    232,
+    129,
+    119,
+    69,
+    108,
+    73,
+    99,
+    127,
+    215,
+    150,
+    27,
+    225,
+    164,
+    199,
+    231,
+    159,
+    176,
+    47,
+    170,
+    115,
+    46,
+    47,
+    62,
+    194,
+    190,
+    168,
+    61,
+    25,
+    98,
+    131,
+    49,
+    52,
+    146,
+    202,
+    169,
+    212,
+    175,
+    241,
+    201,
+    16,
+    233,
+    98,
+    45,
+    42,
+    115,
+    246,
+    37,
+    55,
+    242,
+    112,
+    26,
+    174,
+    246,
+    83,
+    147,
+    20,
+    4,
+    63,
+    123,
+    188,
+    229,
+    183,
+    140,
+    120,
+    105,
+    174,
+    178,
+    24,
+    26,
+    103,
+    228,
+    158,
+    238,
+    210,
+    22,
+    29,
+    175,
+    63,
+    136,
+    27,
+    216,
+    133,
+    146,
+    215,
+    103,
+    246,
+    124,
+    71,
+    23,
+    72,
+    145,
+    25,
+    34,
+    108,
+    47,
+    1,
+    29,
+    76,
+    171,
+    128,
+    62,
+    157,
+    113,
+    101,
+    10,
+    111,
+    128,
+    105,
+    142,
+    47,
+    132,
+    145,
+    209,
+    33,
+    145,
+    160,
+    68,
+    6,
+    251,
+    200,
+    251,
+    213,
+    244,
+    137,
+    37,
+    249,
+    134,
+    48,
+    230,
+    139,
+    251,
+    36,
+    192,
+    188,
+    185,
+    181,
+    93,
+    245,
+    117,
+    16,
+];
+const H_EFF: [u8; 80] = [
+    11,
+    198,
+    159,
+    8,
+    242,
+    238,
+    117,
+    179,
+    88,
+    76,
+    106,
+    14,
+    169,
+    27,
+    53,
+    40,
+    136,
+    226,
+    168,
+    233,
+    20,
+    90,
+    215,
+    104,
+    153,
+    134,
+    255,
+    3,
+    21,
+    8,
+    255,
+    225,
+    50,
+    156,
+    47,
+    23,
+    135,
+    49,
+    219,
+    149,
+    109,
+    130,
+    191,
+    1,
+    93,
+    18,
+    18,
+    176,
+    46,
+    192,
+    236,
+    105,
+    215,
+    71,
+    124,
+    26,
+    233,
+    84,
+    203,
+    192,
+    102,
+    137,
+    246,
+    163,
+    89,
+    137,
+    76,
+    10,
+    222,
+    187,
+    246,
+    180,
+    232,
+    2,
+    0,
+    5,
+    170,
+    169,
+    85,
+    81,
+];
+fn iso3_xnum0() -> Fp2 {
+    Fp2 {
+        a: [
+            0x1ce05e62,
+            0x47f671c7,
+            0x1206393e,
+            0x6dd5707,
+            0xf3fd71a2,
+            0x7c80cd2a,
+            0x9e6cd062,
+            0x48103ea,
+            0xc8d037f6,
+            0xc54516ac,
+            0x920ea41,
+            0x13808f55,
+        ],
+        b: [
+            0x1ce05e62,
+            0x47f671c7,
+            0x1206393e,
+            0x6dd5707,
+            0xf3fd71a2,
+            0x7c80cd2a,
+            0x9e6cd062,
+            0x48103ea,
+            0xc8d037f6,
+            0xc54516ac,
+            0x920ea41,
+            0x13808f55,
+        ],
+    }
+}
+fn iso3_xnum1() -> Fp2 {
+    Fp2 {
+        a: ZERO,
+        b: [
+            0x554c71d0,
+            0x5fe55555,
+            0x236aaaa3,
+            0x873fffdd,
+            0xb26ef918,
+            0x6a6b4619,
+            0x8874945,
+            0x21c28884,
+            0x28cabc5,
+            0x2836cda7,
+            0xa7fd5abd,
+            0xac73310,
+        ],
+    }
+}
+fn iso3_xnum2() -> Fp2 {
+    Fp2 {
+        a: [
+            0x555971c3,
+            0xa0c5555,
+            0x1f9eaaae,
+            0xdb0c0010,
+            0x1d797997,
+            0xb1fb2f94,
+            0xef416e1c,
+            0xd3960742,
+            0xc20556f4,
+            0xb70040e2,
+            0xe581393b,
+            0x149d7861,
+        ],
+        b: [
+            0xaaa638e8,
+            0xaff2aaaa,
+            0x91b55551,
+            0x439fffee,
+            0xd9377c8c,
+            0xb535a30c,
+            0x443a4a2,
+            0x90e14442,
+            0x814655e2,
+            0x941b66d3,
+            0x53fead5e,
+            0x5639988,
+        ],
+    }
+}
+fn iso3_xnum3() -> Fp2 {
+    Fp2 {
+        a: [
+            0x71c725ed,
+            0x40aac71c,
+            0x7a84e38e,
+            0x19095555,
+            0x8f41abc3,
+            0xd817050a,
+            0xc87f6fb1,
+            0xd86485d4,
+            0xf885d059,
+            0x696eb479,
+            0x328002d2,
+            0x198e1a74,
+        ],
+        b: ZERO,
+    }
+}
+fn iso3_xden0() -> Fp2 {
+    Fp2 {
+        a: ZERO,
+        b: [
+            0xff13ab97,
+            0x1f3affff,
+            0x1da3ff3e,
+            0xf25bfc61,
+            0x3819b208,
+            0xca3757cb,
+            0x6f8cec18,
+            0x3e642736,
+            0x6095b089,
+            0x3977bc8,
+            0x3f39a952,
+            0x4f69db1,
+        ],
+    }
+}
+fn iso3_xden1() -> Fp2 {
+    Fp2 {
+        a: [
+            0x27552e,
+            0x44760000,
+            0x43480020,
+            0xdcb8009a,
+            0x4a6e8b59,
+            0x6f7ee9ce,
+            0xc0a95bc6,
+            0xb10330b7,
+            0xfb1e54b7,
+            0x6140b1fc,
+            0x7f0bb4e1,
+            0x381be09,
+        ],
+        b: [
+            0xffd8557d,
+            0x7588ffff,
+            0x6e0bffdf,
+            0x41f3ff64,
+            0xac426aca,
+            0xf7b1e8d2,
+            0x32dbb6f8,
+            0xb3741acd,
+            0x482d581f,
+            0xe9daf5b9,
+            0xba7431b8,
+            0x167f53e0,
+        ],
+    }
+}
+fn iso3_ynum0() -> Fp2 {
+    Fp2 {
+        a: [
+            0xbdfc77be,
+            0x96d8f684,
+            0x3b66d0e2,
+            0xb530e4f4,
+            0x379652fd,
+            0x184a88ff,
+            0xfae804e1,
+            0x57cb23ec,
+            0xada3eba9,
+            0xfd2e39e,
+            0x31c5d5c3,
+            0x8c8055e,
+        ],
+        b: [
+            0xbdfc77be,
+            0x96d8f684,
+            0x3b66d0e2,
+            0xb530e4f4,
+            0x379652fd,
+            0x184a88ff,
+            0xfae804e1,
+            0x57cb23ec,
+            0xada3eba9,
+            0xfd2e39e,
+            0x31c5d5c3,
+            0x8c8055e,
+        ],
+    }
+}
+fn iso3_ynum1() -> Fp2 {
+    Fp2 {
+        a: ZERO,
+        b: [
+            0x1c91b406,
+            0xbf0a71c7,
+            0x8b7638fd,
+            0x4d6d55d2,
+            0x5f205aee,
+            0x9d82f98e,
+            0x1d1a18d5,
+            0xa27aa27b,
+            0xd2938e86,
+            0x2c3b2b2,
+            0xb09807f,
+            0xc7d1342,
+        ],
+    }
+}
+fn iso3_ynum2() -> Fp2 {
+    Fp2 {
+        a: [
+            0x55531c74,
+            0xd7f95555,
+            0x48daaaa8,
+            0x21cffff7,
+            0x6c9bbe46,
+            0x5a9ad186,
+            0x221d251,
+            0x4870a221,
+            0xc0a32af1,
+            0x4a0db369,
+            0x29ff56af,
+            0x2b1ccc4,
+        ],
+        b: [
+            0xaaac8e37,
+            0xe205aaaa,
+            0x68795556,
+            0xfcdc0007,
+            0x8a1537dd,
+            0xc96011a,
+            0xf163406e,
+            0x1c06a963,
+            0x82a881e6,
+            0x10df44c,
+            0xf808feb,
+            0x174f4526,
+        ],
+    }
+}
+fn iso3_ynum3() -> Fp2 {
+    Fp2 {
+        a: [
+            0x2f67f35c,
+            0xa470bda1,
+            0x3327b425,
+            0xc0fe38e2,
+            0xc6f0678d,
+            0xc9d3d0f2,
+            0x5b5a982e,
+            0x1c55c993,
+            0xf0746764,
+            0x27f6c0e2,
+            0x28aa9054,
+            0x117c5e6e,
+        ],
+        b: ZERO,
+    }
+}
+fn iso3_yden0() -> Fp2 {
+    Fp2 {
+        a: [
+            0xfa765adf,
+            0x162ffff,
+            0x83fb75,
+            0x8f7bea48,
+            0x59e93611,
+            0x561b3c22,
+            0xa9c875d5,
+            0x11e19fc1,
+            0x367660,
+            0xca713efc,
+            0x41da1151,
+            0x3c6a03d,
+        ],
+        b: [
+            0xfa765adf,
+            0x162ffff,
+            0x83fb75,
+            0x8f7bea48,
+            0x59e93611,
+            0x561b3c22,
+            0xa9c875d5,
+            0x11e19fc1,
+            0x367660,
+            0xca713efc,
+            0x41da1151,
+            0x3c6a03d,
+        ],
+    }
+}
+fn iso3_yden1() -> Fp2 {
+    Fp2 {
+        a: ZERO,
+        b: [
+            0xfd3b02c5,
+            0x5db0ffff,
+            0x58ebfdba,
+            0xd713f523,
+            0xa84d161a,
+            0x5ea60761,
+            0x4ea6c44a,
+            0xbb2c75a3,
+            0x21c1119b,
+            0xac67359,
+            0xbdacfbf6,
+            0xee3d913,
+        ],
+    }
+}
+fn iso3_yden2() -> Fp2 {
+    Fp2 {
+        a: [
+            0x3affc5,
+            0x66b10000,
+            0x64ec0030,
+            0xcb1400e7,
+            0x6fa5d106,
+            0xa73e5eb5,
+            0xa0fe09a9,
+            0x8984c913,
+            0x78ad7f13,
+            0x11e10afb,
+            0x3e918f52,
+            0x5429d0e,
+        ],
+        b: [
+            0xffc4aae6,
+            0x534dffff,
+            0x4c67ffcf,
+            0x5397ff17,
+            0x870b251d,
+            0xbff273eb,
+            0x52870915,
+            0xdaf28271,
+            0xca9e2dc3,
+            0x393a9cba,
+            0xfaee5748,
+            0x14be74db,
+        ],
+    }
+}
+fn sswu_ellp_a0() -> Fp2 {
+    Fp2 {
+        a: ZERO,
+        b: [
+            0x3135242,
+            0xe53a0000,
+            0xdef80285,
+            0x1080c0f,
+            0xe340f6bd,
+            0xe7889edb,
+            0x26310601,
+            0xb513751,
+            0x17c744ab,
+            0x2d69857,
+            0x79ea5467,
+            0x1220b4e9,
+        ],
+    }
+}
+fn sswu_ellp_b0() -> Fp2 {
+    Fp2 {
+        a: [
+            0xcf89db2,
+            0x22ea0000,
+            0x71380aa4,
+            0x6ec832df,
+            0x3db5a66e,
+            0x6e1b9440,
+            0xa79473ba,
+            0x75bf3c53,
+            0x412c0a34,
+            0x3dd3a569,
+            0x74dc4fd1,
+            0x125cdb5e,
+        ],
+        b: [
+            0xcf89db2,
+            0x22ea0000,
+            0x71380aa4,
+            0x6ec832df,
+            0x3db5a66e,
+            0x6e1b9440,
+            0xa79473ba,
+            0x75bf3c53,
+            0x412c0a34,
+            0x3dd3a569,
+            0x74dc4fd1,
+            0x125cdb5e,
+        ],
+    }
+}
+fn sswu_xi0() -> Fp2 {
+    Fp2 {
+        a: [
+            0xfff9555c,
+            0x87ebffff,
+            0xda8ffffa,
+            0x656fffe5,
+            0x45d33ad2,
+            0xfd07493,
+            0x66576f4,
+            0xd951e663,
+            0x41e980d3,
+            0xde291a3d,
+            0x7dfe040d,
+            0x815664c,
+        ],
+        b: [
+            0xfffcaaae,
+            0x43f5ffff,
+            0xed47fffd,
+            0x32b7fff2,
+            0xa2e99d69,
+            0x7e83a49,
+            0x8332bb7a,
+            0xeca8f331,
+            0xa0f4c069,
+            0xef148d1e,
+            0x3eff0206,
+            0x40ab326,
+        ],
+    }
+}
+
+fn ge(a: Fp, b: Fp) -> bool {
+    let mut i: usize = 12;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+fn diff(a: Fp, b: Fp) -> Fp {
+    let mut out = ZERO;
+    let mut borrow = 0u64;
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        let v = BASE + a[i] - b[i] - borrow;
+        out[i] = v & MASK;
+        borrow = 1 - (v >> 32);
+        i += 1;
+    }
+    out
+}
+
+fn plus(a: Fp, b: Fp) -> Fp {
+    let mut out = ZERO;
+    let mut carry = 0u64;
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        let v = a[i] + b[i] + carry;
+        out[i] = v & MASK;
+        carry = v >> 32;
+        i += 1;
+    }
+    if ge(out, MODULUS) { diff(out, MODULUS) } else { out }
+}
+
+fn neg(a: Fp) -> Fp {
+    if a == ZERO { ZERO } else { diff(MODULUS, a) }
+}
+fn sub(a: Fp, b: Fp) -> Fp {
+    if ge(a, b) { diff(a, b) } else { diff(MODULUS, diff(b, a)) }
+}
+
+// Schoolbook multiplication and Montgomery reduction in base 2^32.
+// Each multiply-add fits in a u64: (B-1)^2 + 2(B-1) = B^2-1.
+fn mul(a: Fp, b: Fp) -> Fp {
+    let mut t = [0u64; 25];
+    let mut i: usize = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        let mut carry = 0u64;
+        let mut j: usize = 0;
+        while j < 12
+            decreases 12 - j
+        {
+            let v = a[i] * b[j] + t[i + j] + carry;
+            t[i + j] = v & MASK;
+            carry = v >> 32;
+            j += 1;
+        }
+        t[i + 12] = carry;
+        i += 1;
+    }
+    i = 0;
+    let modulus = MODULUS;
+    while i < 12
+        decreases 12 - i
+    {
+        let q = (t[i] * MONT_INV) & MASK;
+        let mut carry = 0u64;
+        let mut j: usize = 0;
+        while j < 12
+            decreases 12 - j
+        {
+            let v = q * modulus[j] + t[i + j] + carry;
+            t[i + j] = v & MASK;
+            carry = v >> 32;
+            j += 1;
+        }
+        let mut k = i + 12;
+        while carry != 0 && k < 25
+            decreases 25 - k
+        {
+            let v = t[k] + carry;
+            t[k] = v & MASK;
+            carry = v >> 32;
+            k += 1;
+        }
+        i += 1;
+    }
+    let mut out = ZERO;
+    i = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        out[i] = t[12 + i];
+        i += 1;
+    }
+    if ge(out, MODULUS) { diff(out, MODULUS) } else { out }
+}
+
+fn exp_bit(exponent: &[u8], i: usize) -> bool {
+    (exponent[i / 8] & (128u8 >> ((i % 8) as u32))) != 0
+}
+
+fn fp_pow(x: Fp, exponent: &[u8]) -> Fp {
+    let mut out = ONE;
+    let mut i: usize = 0;
+    let n = 8 * exponent.len();
+    while i < n
+        decreases n - i
+    {
+        out = mul(out, out);
+        if exp_bit(&exponent, i) {
+            out = mul(out, x);
+        }
+        i += 1;
+    }
+    out
+}
+fn inv(x: Fp) -> Fp {
+    let e = INVERSE;
+    fp_pow(x, &e)
+}
+fn sqrt(x: Fp) -> Option<Fp> {
+    let e = ROOT;
+    let y = fp_pow(x, &e);
+    if mul(y, y) == x { Some(y) } else { None }
+}
+fn raw(x: Fp) -> Fp {
+    let mut r = ZERO;
+    r[0] = 1;
+    mul(x, r)
+}
+fn big(x: Fp) -> bool {
+    let a = raw(x);
+    a != ZERO && ge(a, diff(MODULUS, a))
+}
+
+fn f2_zero() -> Fp2 {
+    Fp2 { a: ZERO, b: ZERO }
+}
+fn f2_one() -> Fp2 {
+    Fp2 { a: ONE, b: ZERO }
+}
+fn f2_add(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 { a: plus(a.a, b.a), b: plus(a.b, b.b) }
+}
+fn f2_neg(a: Fp2) -> Fp2 {
+    Fp2 { a: neg(a.a), b: neg(a.b) }
+}
+fn f2_sub(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 { a: sub(a.a, b.a), b: sub(a.b, b.b) }
+}
+fn f2_mul(a: Fp2, b: Fp2) -> Fp2 {
+    let ac = mul(a.a, b.a);
+    let bd = mul(a.b, b.b);
+    Fp2 { a: sub(ac, bd), b: sub(sub(mul(plus(a.a, a.b), plus(b.a, b.b)), ac), bd) }
+}
+fn f2_sq(a: Fp2) -> Fp2 {
+    Fp2 { a: mul(plus(a.a, a.b), sub(a.a, a.b)), b: mul(plus(a.a, a.a), a.b) }
+}
+fn scale(a: Fp2, b: Fp) -> Fp2 {
+    Fp2 { a: mul(a.a, b), b: mul(a.b, b) }
+}
+fn xi(a: Fp2) -> Fp2 {
+    Fp2 { a: sub(a.a, a.b), b: plus(a.a, a.b) }
+}
+fn f2_inv(a: Fp2) -> Fp2 {
+    let d = inv(plus(mul(a.a, a.a), mul(a.b, a.b)));
+    Fp2 { a: mul(a.a, d), b: mul(neg(a.b), d) }
+}
+
+// (x+iy)^2 = a+ib. Solve x^2 = (a +/- sqrt(a^2+b^2))/2,
+// then y = b/(2x). A purely real input also has purely imaginary roots.
+fn f2_sqrt(a: Fp2) -> Option<Fp2> {
+    if a.b == ZERO {
+        match sqrt(a.a) {
+            Some(x) => {
+                return Some(Fp2 { a: x, b: ZERO });
+            }
+            None => {}
+        }
+        return match sqrt(neg(a.a)) {
+            Some(y) => Some(Fp2 { a: ZERO, b: y }),
+            None => None,
+        };
+    }
+    let norm = match sqrt(plus(mul(a.a, a.a), mul(a.b, a.b))) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    let x = match sqrt(mul(plus(a.a, norm), HALF)) {
+        Some(v) => v,
+        None => {
+            match sqrt(mul(sub(a.a, norm), HALF)) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            }
+        }
+    };
+    if x == ZERO {
+        return None;
+    }
+    let y = mul(a.b, inv(plus(x, x)));
+    let root = Fp2 { a: x, b: y };
+    if f2_sq(root) == a { Some(root) } else { None }
+}
+
+fn f2_sign(a: Fp2) -> bool {
+    let v = if a.a != ZERO { raw(a.a) } else { raw(a.b) };
+    (v[0] & 1) != 0
+}
+
+fn read_fp(bytes: &[u8], at: usize, flags: bool) -> Option<Fp> {
+    if at > bytes.len() || bytes.len() - at < 48 {
+        return None;
+    }
+    let mut v = ZERO;
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        let byte = if i == 0 && flags { bytes[at + i] & 31 } else { bytes[at + i] };
+        let k = 47 - i;
+        v[k / 4] |= (byte as u64) << ((8 * (k % 4)) as u32);
+        i += 1;
+    }
+    if ge(v, MODULUS) { None } else { Some(mul(v, R2)) }
+}
+
+fn fp_sq(a: Fp) -> Fp {
+    mul(a, a)
+}
+
+// Jacobian coordinates X/Z², Y/Z³. Z=0 represents infinity internally.
+fn g1_infinity() -> G1 {
+    G1 { x: ZERO, y: ONE, z: ZERO }
+}
+fn g1_double(p: G1) -> G1 {
+    let xx = fp_sq(p.x);
+    let yy = fp_sq(p.y);
+    let yyyy = fp_sq(yy);
+    let s0 = sub(sub(fp_sq(plus(p.x, yy)), xx), yyyy);
+    let s = plus(s0, s0);
+    let m = plus(plus(xx, xx), xx);
+    let x = sub(fp_sq(m), plus(s, s));
+    let two = plus(yyyy, yyyy);
+    let four = plus(two, two);
+    let y = sub(mul(m, sub(s, x)), plus(four, four));
+    let yz = mul(p.y, p.z);
+    G1 { x: x, y: y, z: plus(yz, yz) }
+}
+fn g1_add(p: G1, q: G1) -> G1 {
+    if p.z == ZERO {
+        return q;
+    }
+    if q.z == ZERO {
+        return p;
+    }
+    let zz1 = fp_sq(p.z);
+    let zz2 = fp_sq(q.z);
+    let u1 = mul(p.x, zz2);
+    let u2 = mul(q.x, zz1);
+    let s1 = mul(p.y, mul(q.z, zz2));
+    let s2 = mul(q.y, mul(p.z, zz1));
+    if u1 == u2 {
+        return if s1 == s2 { g1_double(p) } else { g1_infinity() };
+    }
+    let h = sub(u2, u1);
+    let i = fp_sq(plus(h, h));
+    let j = mul(h, i);
+    let delta = sub(s2, s1);
+    let r = plus(delta, delta);
+    let v = mul(u1, i);
+    let x = sub(sub(fp_sq(r), j), plus(v, v));
+    let y1j = mul(s1, j);
+    let y = sub(mul(r, sub(v, x)), plus(y1j, y1j));
+    let z = mul(sub(sub(fp_sq(plus(p.z, q.z)), zz1), zz2), h);
+    G1 { x: x, y: y, z: z }
+}
+fn g1_scalar(p: G1, scalar: &[u8]) -> G1 {
+    let mut r = g1_infinity();
+    let mut i: usize = 0;
+    let n = scalar.len() * 8;
+    while i < n
+        decreases n - i
+    {
+        r = g1_double(r);
+        if exp_bit(&scalar, i) {
+            r = g1_add(r, p);
+        }
+        i += 1;
+    }
+    r
+}
+fn g1_affine(p: G1) -> G1 {
+    let zi = inv(p.z);
+    let zz = fp_sq(zi);
+    G1 { x: mul(p.x, zz), y: mul(p.y, mul(zi, zz)), z: ONE }
+}
+
+// Jacobian coordinates X/Z², Y/Z³. Z=0 represents infinity internally.
+fn g2_infinity() -> G2 {
+    G2 { x: f2_zero(), y: f2_one(), z: f2_zero() }
+}
+fn g2_double(p: G2) -> G2 {
+    let xx = f2_sq(p.x);
+    let yy = f2_sq(p.y);
+    let yyyy = f2_sq(yy);
+    let s0 = f2_sub(f2_sub(f2_sq(f2_add(p.x, yy)), xx), yyyy);
+    let s = f2_add(s0, s0);
+    let m = f2_add(f2_add(xx, xx), xx);
+    let x = f2_sub(f2_sq(m), f2_add(s, s));
+    let two = f2_add(yyyy, yyyy);
+    let four = f2_add(two, two);
+    let y = f2_sub(f2_mul(m, f2_sub(s, x)), f2_add(four, four));
+    let yz = f2_mul(p.y, p.z);
+    G2 { x: x, y: y, z: f2_add(yz, yz) }
+}
+fn g2_add(p: G2, q: G2) -> G2 {
+    if p.z == f2_zero() {
+        return q;
+    }
+    if q.z == f2_zero() {
+        return p;
+    }
+    let zz1 = f2_sq(p.z);
+    let zz2 = f2_sq(q.z);
+    let u1 = f2_mul(p.x, zz2);
+    let u2 = f2_mul(q.x, zz1);
+    let s1 = f2_mul(p.y, f2_mul(q.z, zz2));
+    let s2 = f2_mul(q.y, f2_mul(p.z, zz1));
+    if u1 == u2 {
+        return if s1 == s2 { g2_double(p) } else { g2_infinity() };
+    }
+    let h = f2_sub(u2, u1);
+    let i = f2_sq(f2_add(h, h));
+    let j = f2_mul(h, i);
+    let delta = f2_sub(s2, s1);
+    let r = f2_add(delta, delta);
+    let v = f2_mul(u1, i);
+    let x = f2_sub(f2_sub(f2_sq(r), j), f2_add(v, v));
+    let y1j = f2_mul(s1, j);
+    let y = f2_sub(f2_mul(r, f2_sub(v, x)), f2_add(y1j, y1j));
+    let z = f2_mul(f2_sub(f2_sub(f2_sq(f2_add(p.z, q.z)), zz1), zz2), h);
+    G2 { x: x, y: y, z: z }
+}
+fn g2_scalar(p: G2, scalar: &[u8]) -> G2 {
+    let mut r = g2_infinity();
+    let mut i: usize = 0;
+    let n = scalar.len() * 8;
+    while i < n
+        decreases n - i
+    {
+        r = g2_double(r);
+        if exp_bit(&scalar, i) {
+            r = g2_add(r, p);
+        }
+        i += 1;
+    }
+    r
+}
+fn g2_affine(p: G2) -> G2 {
+    let zi = f2_inv(p.z);
+    let zz = f2_sq(zi);
+    G2 { x: f2_mul(p.x, zz), y: f2_mul(p.y, f2_mul(zi, zz)), z: f2_one() }
+}
+
+fn decompress_key(bytes: &[u8], at: usize) -> Option<G1> {
+    if at >= bytes.len() || (bytes[at] & 192) != 128 {
+        return None;
+    }
+    let x = match read_fp(&bytes, at, true) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let y0 = match sqrt(plus(mul(mul(x, x), x), FOUR)) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let y = if big(y0) != ((bytes[at] & 32) != 0) { neg(y0) } else { y0 };
+    let p = G1 { x: x, y: y, z: ONE };
+    let order = ORDER;
+    let check = g1_scalar(p, &order);
+    if check.z != ZERO { None } else { Some(p) }
+}
+
+fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
+    if (bytes[0] & 192) != 128 {
+        return None;
+    }
+    let b = match read_fp(&bytes, 0, true) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let a = match read_fp(&bytes, 48, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let x = Fp2 { a: a, b: b };
+    let y0 = match f2_sqrt(f2_add(f2_mul(f2_sq(x), x), Fp2 { a: FOUR, b: FOUR })) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let sign = if y0.b != ZERO { big(y0.b) } else { big(y0.a) };
+    let y = if sign != ((bytes[0] & 32) != 0) { f2_neg(y0) } else { y0 };
+    let p = G2 { x: x, y: y, z: f2_one() };
+    let order = ORDER;
+    let check = g2_scalar(p, &order);
+    if check.z != f2_zero() { None } else { Some(p) }
+}
+
+// RFC 9380 section 5.3.1 for two Fp2 elements, L=64 and a fixed 32-byte digest.
+fn expand(message: &[u8], dst: &[u8], augmentation: &[u8]) -> [u8; 256] {
+    let length = [dst.len() as u8];
+    let mut ctx = sha2::new();
+    let zero = [0u8; 64];
+    let suffix = [1u8, 0, 0];
+    sha2::update(&mut ctx, &zero);
+    sha2::update(&mut ctx, &augmentation);
+    sha2::update(&mut ctx, &message);
+    sha2::update(&mut ctx, &suffix);
+    sha2::update(&mut ctx, &dst);
+    sha2::update(&mut ctx, &length);
+    let b0 = sha2::finalize(&ctx);
+    let mut prev = [0u8; 32];
+    let mut out = [0u8; 256];
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let mut block = [0u8; 32];
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            block[j] = prev[j] ^ b0[j];
+            j += 1;
+        }
+        let mut next = sha2::new();
+        sha2::update(&mut next, &block);
+        let counter = [(i + 1) as u8];
+        sha2::update(&mut next, &counter);
+        sha2::update(&mut next, &dst);
+        sha2::update(&mut next, &length);
+        prev = sha2::finalize(&next);
+        j = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            out[32 * i + j] = prev[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn field_from_wide(bytes: &[u8; 256], at: usize) -> Fp {
+    let mut r = ZERO;
+    let mut radix = ZERO;
+    radix[0] = 256;
+    radix = mul(radix, R2);
+    let mut i: usize = 0;
+    while i < 64
+        decreases 64 - i
+    {
+        let mut digit = ZERO;
+        digit[0] = bytes[at + i] as u64;
+        r = plus(mul(r, radix), mul(digit, R2));
+        i += 1;
+    }
+    r
+}
+
+fn polynomial3(x: Fp2, a0: Fp2, a1: Fp2, a2: Fp2, a3: Fp2) -> Fp2 {
+    f2_add(f2_mul(f2_add(f2_mul(f2_add(f2_mul(a3, x), a2), x), a1), x), a0)
+}
+
+// RFC 9380 sections 6.6.2, 8.8.2 and Appendix E.3. A zero denominator in
+// the isogeny maps to the identity. Its Jacobian representation has Z zero.
+fn map_g2(u: Fp2) -> Option<G2> {
+    let a = sswu_ellp_a0();
+    let b = sswu_ellp_b0();
+    let z = sswu_xi0();
+    let zu2 = f2_mul(z, f2_sq(u));
+    let t = f2_add(f2_sq(zu2), zu2);
+    let den = if t == f2_zero() { f2_mul(a, z) } else { f2_neg(f2_mul(a, t)) };
+    let mut x = f2_mul(f2_mul(b, f2_add(t, f2_one())), f2_inv(den));
+    let gx = f2_add(f2_mul(f2_add(f2_sq(x), a), x), b);
+    let mut y = match f2_sqrt(gx) {
+        Some(v) => v,
+        None => {
+            x = f2_mul(x, zu2);
+            match f2_sqrt(f2_add(f2_mul(f2_add(f2_sq(x), a), x), b)) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            }
+        }
+    };
+    if f2_sign(y) != f2_sign(u) {
+        y = f2_neg(y);
+    }
+    let xn = polynomial3(x, iso3_xnum0(), iso3_xnum1(), iso3_xnum2(), iso3_xnum3());
+    let xd = f2_add(f2_mul(f2_add(x, iso3_xden1()), x), iso3_xden0());
+    let yn = f2_mul(y, polynomial3(x, iso3_ynum0(), iso3_ynum1(), iso3_ynum2(), iso3_ynum3()));
+    let yd = polynomial3(x, iso3_yden0(), iso3_yden1(), iso3_yden2(), f2_one());
+    let common = f2_mul(xd, yd);
+    let z2 = f2_sq(common);
+    Some(G2 { x: f2_mul(f2_mul(xn, yd), common), y: f2_mul(f2_mul(yn, xd), z2), z: common })
+}
+
+fn hash_point(message: &[u8], dst: &[u8], augmentation: &[u8]) -> Option<G2> {
+    let uniform = if dst.len() > 255 {
+        let label = b"H2C-OVERSIZE-DST-";
+        let mut ctx = sha2::new();
+        sha2::update(&mut ctx, &label);
+        sha2::update(&mut ctx, &dst);
+        let short = sha2::finalize(&ctx);
+        expand(&message, &short, &augmentation)
+    } else {
+        expand(&message, &dst, &augmentation)
+    };
+    let u = Fp2 { a: field_from_wide(&uniform, 0), b: field_from_wide(&uniform, 64) };
+    let v = Fp2 { a: field_from_wide(&uniform, 128), b: field_from_wide(&uniform, 192) };
+    let p = match map_g2(u) {
+        Some(pt) => pt,
+        None => {
+            return None;
+        }
+    };
+    let q = match map_g2(v) {
+        Some(pt) => pt,
+        None => {
+            return None;
+        }
+    };
+    let cofactor = H_EFF;
+    let h = g2_scalar(g2_add(p, q), &cofactor);
+    if h.z == f2_zero() { None } else { Some(g2_affine(h)) }
+}
+
+// Fp6 = Fp2[v]/(v^3-(1+i)); Fp12 = Fp6[w]/(w²-v).
+fn f6_zero() -> Fp6 {
+    Fp6 { a: f2_zero(), b: f2_zero(), c: f2_zero() }
+}
+fn f6_one() -> Fp6 {
+    Fp6 { a: f2_one(), b: f2_zero(), c: f2_zero() }
+}
+fn f6_add(x: Fp6, y: Fp6) -> Fp6 {
+    Fp6 { a: f2_add(x.a, y.a), b: f2_add(x.b, y.b), c: f2_add(x.c, y.c) }
+}
+fn f6_sub(x: Fp6, y: Fp6) -> Fp6 {
+    Fp6 { a: f2_sub(x.a, y.a), b: f2_sub(x.b, y.b), c: f2_sub(x.c, y.c) }
+}
+fn times_v(x: Fp6) -> Fp6 {
+    Fp6 { a: xi(x.c), b: x.a, c: x.b }
+}
+fn f6_mul(x: Fp6, y: Fp6) -> Fp6 {
+    let a = f2_mul(x.a, y.a);
+    let b = f2_mul(x.b, y.b);
+    let c = f2_mul(x.c, y.c);
+    let bc = f2_sub(f2_sub(f2_mul(f2_add(x.b, x.c), f2_add(y.b, y.c)), b), c);
+    let ab = f2_sub(f2_sub(f2_mul(f2_add(x.a, x.b), f2_add(y.a, y.b)), a), b);
+    let ac = f2_sub(f2_sub(f2_mul(f2_add(x.a, x.c), f2_add(y.a, y.c)), a), c);
+    Fp6 { a: f2_add(a, xi(bc)), b: f2_add(ab, xi(c)), c: f2_add(ac, b) }
+}
+fn f12_one() -> Fp12 {
+    Fp12 { a: f6_one(), b: f6_zero() }
+}
+fn f12_mul(x: Fp12, y: Fp12) -> Fp12 {
+    let a = f6_mul(x.a, y.a);
+    let b = f6_mul(x.b, y.b);
+    let cross = f6_mul(f6_add(x.a, x.b), f6_add(y.a, y.b));
+    Fp12 { a: f6_add(a, times_v(b)), b: f6_sub(f6_sub(cross, a), b) }
+}
+fn f12_sq(x: Fp12) -> Fp12 {
+    let ab = f6_mul(x.a, x.b);
+    let sum = f6_mul(f6_add(x.a, x.b), f6_add(x.a, times_v(x.b)));
+    Fp12 { a: f6_sub(f6_sub(sum, ab), times_v(ab)), b: f6_add(ab, ab) }
+}
+
+#[derive(Copy)]
+struct Line {
+    y: Fp2,
+    x: Fp2,
+    c: Fp2,
+}
+
+// Miller lines for the BLS12-381 M twist in Jacobian coordinates.
+// Algorithms 26 and 27 of ePrint 2010/354, as used by zkcrypto/bls12_381.
+fn tangent(r: &mut G2) -> Line {
+    let xx = f2_sq(r.x);
+    let yy = f2_sq(r.y);
+    let yyyy = f2_sq(yy);
+    let s0 = f2_sub(f2_sub(f2_sq(f2_add(yy, r.x)), xx), yyyy);
+    let s = f2_add(s0, s0);
+    let m = f2_add(f2_add(xx, xx), xx);
+    let m2 = f2_sq(m);
+    let zz = f2_sq(r.z);
+    let mx = f2_add(r.x, m);
+    r.x = f2_sub(f2_sub(m2, s), s);
+    r.z = f2_sub(f2_sub(f2_sq(f2_add(r.z, r.y)), yy), zz);
+    let two = f2_add(yyyy, yyyy);
+    let four = f2_add(two, two);
+    r.y = f2_sub(f2_mul(f2_sub(s, r.x), m), f2_add(four, four));
+    let mzz = f2_mul(m, zz);
+    let yy2 = f2_add(yy, yy);
+    let lc = f2_sub(f2_sub(f2_sub(f2_sq(mx), xx), m2), f2_add(yy2, yy2));
+    let ly = f2_mul(r.z, zz);
+    Line { y: f2_add(ly, ly), x: f2_neg(f2_add(mzz, mzz)), c: lc }
+}
+
+fn chord(r: &mut G2, q: G2) -> Line {
+    let zz = f2_sq(r.z);
+    let yy = f2_sq(q.y);
+    let t0 = f2_mul(zz, q.x);
+    let t1 = f2_mul(f2_sub(f2_sub(f2_sq(f2_add(q.y, r.z)), yy), zz), zz);
+    let h = f2_sub(t0, r.x);
+    let h2 = f2_sq(h);
+    let two = f2_add(h2, h2);
+    let four = f2_add(two, two);
+    let j = f2_mul(four, h);
+    let slope = f2_sub(f2_sub(t1, r.y), r.y);
+    let sx = f2_mul(slope, q.x);
+    let v = f2_mul(four, r.x);
+    r.x = f2_sub(f2_sub(f2_sub(f2_sq(slope), j), v), v);
+    r.z = f2_sub(f2_sub(f2_sq(f2_add(r.z, h)), zz), h2);
+    let yj = f2_mul(r.y, j);
+    r.y = f2_sub(f2_mul(f2_sub(v, r.x), slope), f2_add(yj, yj));
+    let cross = f2_sub(f2_sub(f2_sq(f2_add(q.y, r.z)), yy), f2_sq(r.z));
+    Line { y: f2_add(r.z, r.z), x: f2_neg(f2_add(slope, slope)), c: f2_sub(f2_add(sx, sx), cross) }
+}
+
+fn evaluate(l: Line, p: G1) -> Fp12 {
+    Fp12 {
+        a: Fp6 { a: l.c, b: scale(l.x, p.x), c: f2_zero() },
+        b: Fp6 { a: f2_zero(), b: scale(l.y, p.y), c: f2_zero() },
+    }
+}
+fn paired_lines(f: Fp12, l: Line, p: G1, k: Line, gen: G1) -> Fp12 {
+    f12_mul(f12_mul(f, evaluate(l, p)), evaluate(k, gen))
+}
+
+fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
+    let gen = G1 { x: X_GEN, y: neg(Y_GEN), z: ONE };
+    let mut u = h;
+    let mut v = sig;
+    let mut f = f12_one();
+    let x = 0xd201000000010000u64;
+    let mut bit: usize = 63;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        f = f12_sq(f);
+        let l = tangent(&mut u);
+        let k = tangent(&mut v);
+        f = paired_lines(f, l, p, k, gen);
+        if ((x >> (bit as u32)) & 1) != 0 {
+            let ln = chord(&mut u, h);
+            let kn = chord(&mut v, sig);
+            f = paired_lines(f, ln, p, kn, gen);
+        }
+    }
+    // BLS x is negative. Conjugation fixes unity, so the test for unity
+    // after final exponentiation is identical for positive and negative x.
+    let e = FINAL_EXP;
+    let mut out = f12_one();
+    let mut i: usize = 0;
+    let n = 8 * e.len();
+    while i < n
+        decreases n - i
+    {
+        out = f12_sq(out);
+        if exp_bit(&e, i) {
+            out = f12_mul(out, f);
+        }
+        i += 1;
+    }
+    out == f12_one()
+}
+
+fn same_key(keys: &[u8], at: usize, before: usize) -> bool {
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        if keys[at + i] != keys[before + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn verify_aggregate(
+    keys: &[u8],
+    key_bytes: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    if key_bytes == 0 || key_bytes > keys.len() || key_bytes % 48 != 0 {
+        return false;
+    }
+    let mut total = g1_infinity();
+    let mut i: usize = 0;
+    while i < key_bytes
+        decreases key_bytes - i
+    {
+        let mut j: usize = 0;
+        while j < i
+            decreases i - j
+        {
+            if same_key(&keys, i, j) {
+                return false;
+            }
+            j += 48;
+        }
+        let key = match decompress_key(&keys, i) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        total = g1_add(total, key);
+        i += 48;
+    }
+    if total.z == ZERO {
+        return false;
+    }
+    let sig = match decompress_signature(&signature) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let empty = b"";
+    let h = match hash_point(&digest, &dst, &empty) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    pairing_matches(g1_affine(total), h, sig)
+}
+
+pub fn verify(
+    key: &[u8; 48],
+    message: &[u8],
+    signature: &[u8; 96],
+    dst: &[u8],
+    augmentation: &[u8],
+) -> bool {
+    let point = match decompress_key(&key, 0) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let sig = match decompress_signature(&signature) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let h = match hash_point(&message, &dst, &augmentation) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    pairing_matches(point, h, sig)
+}
+
+#[test]
+fn basic_field_arithmetic() {
+    let two = plus(ONE, ONE);
+    let four = mul(two, two);
+    let reduced = plus(neg(ONE), two);
+    assert four == FOUR && reduced == ONE;
+    let i = Fp2 { a: ZERO, b: ONE };
+    let minus_one = f2_sq(i);
+    let expected = neg(ONE);
+    assert minus_one.a == expected && minus_one.b == ZERO;
+}
+
+#[test]
+fn malformed_or_empty_verification() {
+    let data = [0u8; 48];
+    let sig = [0u8; 96];
+    let msg = [0u8; 32];
+    let empty = b"";
+    let repeated = verify_aggregate(&data, 0, &msg, &sig);
+    let bad = verify(&data, &msg, &sig, &empty, &empty);
+    assert !bad && !repeated;
+}

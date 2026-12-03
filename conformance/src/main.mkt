@@ -1,0 +1,51 @@
+// A row contains one key count byte, compressed G1 keys, a digest and a G2 signature.
+fn fill(out: &mut [u8], n: usize) -> bool
+    uses io
+{
+    if n > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let mut cases: usize = 0;
+    while cases < 65535
+        decreases 65535 - cases
+    {
+        let count = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let n = 48 * (count as usize);
+        let mut keys = [0u8; 1488];
+        let mut msg = [0u8; 32];
+        let mut sig = [0u8; 96];
+        let a = fill(&mut keys, n);
+        let b = fill(&mut msg, 32);
+        let c = fill(&mut sig, 96);
+        if !a || !b || !c {
+            return 1;
+        }
+        let ok = bls_min_pk::verify_aggregate(&keys, n, &msg, &sig);
+        print_uint(if ok { 1 } else { 0 });
+        println();
+        cases += 1;
+    }
+    1
+}

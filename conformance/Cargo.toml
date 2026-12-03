@@ -1,0 +1,14 @@
+[package]
+name = "bls-reference"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "bls-reference"
+path = "reference.rs"
+
+[dependencies]
+blst = "=0.3.17"
+
+[workspace]

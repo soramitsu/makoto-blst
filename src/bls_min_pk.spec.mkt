@@ -1,0 +1,20 @@
+/// Check an IETF min-pk POP aggregate over a common 32-byte digest.
+/// The caller supplies distinct compressed G1 keys from an authenticated,
+/// proof-of-possession-admitted committee. key_bytes is the used prefix.
+/// The signature is a compressed G2 point. All inputs are public.
+pub fn verify_aggregate(
+    keys: &[u8],
+    key_bytes: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool;
+
+/// Verify one canonical min-pk signature after RFC 9380 hash-to-G2 over the
+/// augmentation followed by the message, using the supplied domain tag.
+pub fn verify(
+    key: &[u8; 48],
+    message: &[u8],
+    signature: &[u8; 96],
+    dst: &[u8],
+    augmentation: &[u8],
+) -> bool;
