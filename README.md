@@ -22,7 +22,7 @@ only runtime library dependency is the Makoto SHA-256 implementation.
 The [implementation](src/bls_min_pk.mkt) uses 32-bit Montgomery digits for
 the base field, the quadratic/sextic/dodecic field tower, Jacobian point
 arithmetic, RFC 9380 SHA-256 XMD with simplified SWU and the G2 isogeny, and
-a two-pair optimal Ate Miller loop. It uses the full final exponent. Execution
+a two-pair optimal Ate Miller loop. For the final identity test it applies the squared Frobenius map and the 1,268-bit hard exponent, then checks membership in the nonzero sextic subfield. Execution
 time depends on public inputs. Signing, secret operations and multi-message
 aggregate verification are outside the implemented surface.
 
@@ -36,13 +36,16 @@ git clone https://github.com/soramitsu/makoto-blst.git blst
 cd blst
 kamotsu check
 kamotsu test --native
+python3 conformance/final_exponent.py
 python3 conformance/compare.py
 ```
 
 The conformance runner executes checked native Makoto and Rust `blst` 0.3.17,
 checks every vendored v0.1.2 single-signature and fast aggregate vector, and
 adds rejection cases for altered digests, repeated and cancelling keys, and
-invalid encodings. Full pairings exceed the bootstrap interpreter step budget.
+invalid encodings. It also tests generated aggregates for every Iroha quorum
+from three through 21 signers, plus one and 31 signers. The separate arithmetic
+check derives the exponent and Frobenius constants from the BLS curve parameter. Full pairings exceed the bootstrap interpreter step budget.
 
 ## Attribution and assurance
 

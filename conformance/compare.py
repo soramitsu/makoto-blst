@@ -33,6 +33,26 @@ def cases():
     yield "noncanonical G2 x", [key], msg, noncanonical + sig[48:], False
 
 
+def generated_cases(command):
+    wire = subprocess.check_output(command, cwd=HERE)
+    pos = 0
+    for count in [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 31]:
+        if wire[pos:pos + 1] != bytes([count]):
+            raise ValueError("incorrect Rust-generated roster size")
+        pos += 1
+        keys = [wire[pos + 48*i:pos + 48*(i+1)] for i in range(count + 1)]
+        pos += 48 * len(keys)
+        digest, signature = wire[pos:pos + 32], wire[pos + 32:pos + 128]
+        pos += 128
+        if len(signature) != 96:
+            raise ValueError("truncated Rust-generated aggregate")
+        yield f"{count} signers", keys[:-1], digest, signature, True
+        yield f"{count} changed digest", keys[:-1], bytes([digest[0] ^ 1]) + digest[1:], signature, False
+        yield f"{count} different signer", keys[1:], digest, signature, False
+    if pos != len(wire):
+        raise ValueError("trailing aggregate fixture bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kamotsu", default="kamotsu")
@@ -40,9 +60,10 @@ def main():
     args = parser.parse_args()
     compiler = Path(shutil.which(args.kamotsu)).resolve()
     subprocess.run([compiler, "build"], cwd=HERE, check=True)
-    vectors = list(cases())
-    data = b"".join(bytes([len(ks)]) + b"".join(ks) + msg + sig for _, ks, msg, sig, _ in vectors)
     rust = [args.reference.resolve()] if args.reference else ["cargo", "run", "--quiet", "--locked"]
+    generate = [*rust, "--generate"] if args.reference else [*rust, "--", "--generate"]
+    vectors = [*cases(), *generated_cases(generate)]
+    data = b"".join(bytes([len(ks)]) + b"".join(ks) + msg + sig for _, ks, msg, sig, _ in vectors)
     for name, command in [("Makoto", [HERE / "target/debug/bls_vectors"]), ("Rust", rust)]:
         result = subprocess.check_output(command, cwd=HERE, input=data).splitlines()
         if len(result) != len(vectors):
