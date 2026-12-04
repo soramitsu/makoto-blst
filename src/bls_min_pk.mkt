@@ -278,21 +278,16 @@ const FROB_V: Fp = [
     0xc61577f7, 0x16a8ca3a, 0x74fd029b, 0xc26a2ff8,
     0x60701c6e, 0x3636b766, 0x241b6160, 0x051ba4ab,
 ];
-const HARD_EXP: [u8; 159] = [
-    0x0f, 0x68, 0x6b, 0x3d, 0x80, 0x7d, 0x01, 0xc0, 0xbd, 0x38, 0xc3, 0x19,
-    0x5c, 0x89, 0x9e, 0xd3, 0xcd, 0xe8, 0x8e, 0xeb, 0x99, 0x6c, 0xa3, 0x94,
-    0x50, 0x66, 0x32, 0x52, 0x8d, 0x6a, 0x9a, 0x2f, 0x23, 0x00, 0x63, 0xcf,
-    0x08, 0x15, 0x17, 0xf6, 0x8f, 0x77, 0x64, 0xc2, 0x8b, 0x6f, 0x8a, 0xe5,
-    0xa7, 0x2b, 0xce, 0x8d, 0x63, 0xcb, 0x9f, 0x82, 0x7e, 0xca, 0x0b, 0xa6,
-    0x21, 0x31, 0x5b, 0x20, 0x76, 0x99, 0x50, 0x03, 0xfc, 0x77, 0xa1, 0x79,
-    0x88, 0xf8, 0x76, 0x1b, 0xdc, 0x51, 0xdc, 0x23, 0x78, 0xb9, 0x03, 0x90,
-    0x96, 0xd1, 0xb7, 0x67, 0xf1, 0x7f, 0xcb, 0xde, 0x78, 0x37, 0x65, 0x91,
-    0x5c, 0x97, 0xf3, 0x6c, 0x6f, 0x18, 0x21, 0x2e, 0xd0, 0xb2, 0x83, 0xed,
-    0x23, 0x7d, 0xb4, 0x21, 0xd1, 0x60, 0xae, 0xb6, 0xa1, 0xe7, 0x99, 0x83,
-    0x77, 0x49, 0x40, 0x99, 0x67, 0x54, 0xc8, 0xc7, 0x1a, 0x26, 0x29, 0xb0,
-    0xde, 0xa2, 0x36, 0x90, 0x5c, 0xe9, 0x37, 0x33, 0x5d, 0x5b, 0x68, 0xfa,
-    0x99, 0x12, 0xaa, 0xe2, 0x08, 0xcc, 0xf1, 0xe5, 0x16, 0xc3, 0xf4, 0x38,
-    0xe3, 0xba, 0x79,
+// w^p = w * (1+i)^((p-1)/6).
+const FROB_P_W_RE: Fp = [
+    0xb319d465, 0x07089552, 0xb50a8313, 0xc6695f92,
+    0xd117228f, 0x97e83ccc, 0xb2dc29ee, 0xa35baeca,
+    0x5daace4d, 0x1ce393ea, 0xb0fb66eb, 0x08f2220f,
+];
+const FROB_P_W_IM: Fp = [
+    0x4ce5d646, 0xb2f66aad, 0xfc497cec, 0x5842a06b,
+    0x2599d394, 0xcf4895d4, 0x40a8e8d0, 0xc11b9cba,
+    0xe5a0de89, 0x2e3813cb, 0x88847faf, 0x110eefda,
 ];
 const H_EFF: [u8; 80] = [
     11,
@@ -1487,21 +1482,61 @@ fn frobenius_squared(x: Fp12) -> Fp12 {
     }
 }
 
-fn final_is_one(f: Fp12) -> bool {
-    // E = (p⁶-1)(p²+1)H, H = (p⁴-p²+1)/r. For nonzero z,
-    // z^(p⁶-1) = 1 exactly when z belongs to Fp6 (its w coefficient is zero).
-    if f.b == f6_zero() { return f.a != f6_zero(); }
-    let base = f12_mul(f, frobenius_squared(f));
-    let e = HARD_EXP;
-    let mut out = f12_one();
-    let mut i: usize = 0;
-    let n = 8 * e.len();
-    while i < n decreases n - i {
-        out = f12_sq(out);
-        if exp_bit(&e, i) { out = f12_mul(out, base); }
-        i += 1;
+fn conjugate_fp2(x: Fp2) -> Fp2 {
+    Fp2 { a: x.a, b: neg(x.b) }
+}
+
+fn frobenius(x: Fp12) -> Fp12 {
+    let w = Fp2 { a: FROB_P_W_RE, b: FROB_P_W_IM };
+    let w2 = f2_sq(w);
+    let w3 = f2_mul(w2, w);
+    let w4 = f2_sq(w2);
+    let w5 = f2_mul(w4, w);
+    Fp12 {
+        a: Fp6 {
+            a: conjugate_fp2(x.a.a),
+            b: f2_mul(conjugate_fp2(x.a.b), w2),
+            c: f2_mul(conjugate_fp2(x.a.c), w4),
+        },
+        b: Fp6 {
+            a: f2_mul(conjugate_fp2(x.b.a), w),
+            b: f2_mul(conjugate_fp2(x.b.b), w3),
+            c: f2_mul(conjugate_fp2(x.b.c), w5),
+        },
     }
-    out.b == f6_zero()
+}
+
+// In Fp12*/Fp6* conjugation represents inversion because z * conjugate(z) is a norm.
+fn quotient_inverse(z: Fp12) -> Fp12 {
+    Fp12 { a: z.a, b: Fp6 { a: f2_neg(z.b.a), b: f2_neg(z.b.b), c: f2_neg(z.b.c) } }
+}
+
+// Raise a quotient representative to the negative BLS12-381 curve parameter x.
+fn quotient_pow_x(z: Fp12) -> Fp12 {
+    let magnitude = 0xd201000000010000u64;
+    let mut out = z;
+    let mut bit: usize = 63;
+    while bit > 0 decreases bit {
+        bit -= 1;
+        out = f12_sq(out);
+        if ((magnitude >> (bit as u32)) & 1) != 0 { out = f12_mul(out, z); }
+    }
+    quotient_inverse(out)
+}
+
+fn final_is_one(f: Fp12) -> bool {
+    // For nonzero f, raising to p^6-1 kills exactly Fp6*. Test in that quotient.
+    if f.b == f6_zero() { return f.a != f6_zero(); }
+    let g = f12_mul(f, frobenius_squared(f));
+    // H = (p^4-p^2+1)/r. Since r is prime to 3, testing 3H gives the same
+    // identity decision. The curve equation gives 3H = 3+(x-1)^2(p+x)(p^2+x^2-1).
+    let t = f12_mul(quotient_pow_x(g), quotient_inverse(g));
+    let u = f12_mul(quotient_pow_x(t), quotient_inverse(t));
+    let v = f12_mul(frobenius(u), quotient_pow_x(u));
+    let x2 = quotient_pow_x(quotient_pow_x(v));
+    let factor = f12_mul(f12_mul(frobenius_squared(v), x2), quotient_inverse(v));
+    let representative = f12_mul(factor, f12_mul(f12_sq(g), g));
+    representative.b == f6_zero()
 }
 
 fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
@@ -1650,6 +1685,12 @@ fn frobenius_squared_cycles_and_conjugates_the_quadratic_extension() {
         a: Fp6 { a: f2_one(), b: Fp2 { a: ONE, b: FOUR }, c: Fp2 { a: FOUR, b: ONE } },
         b: Fp6 { a: Fp2 { a: FOUR, b: FOUR }, b: f2_one(), c: Fp2 { a: ONE, b: FOUR } },
     };
+    let p_then_p = frobenius(frobenius(x));
+    let p2 = frobenius_squared(x);
+    assert (p_then_p == p2);
+    let norm = f12_mul(x, quotient_inverse(x));
+    let zero6 = f6_zero();
+    assert (norm.b == zero6 && norm.a != zero6);
     let third = frobenius_squared(frobenius_squared(frobenius_squared(x)));
     let sixth = frobenius_squared(frobenius_squared(frobenius_squared(third)));
     let conjugate = f6_sub(f6_zero(), x.b);

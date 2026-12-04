@@ -22,9 +22,7 @@ only runtime library dependency is the Makoto SHA-256 implementation.
 The [implementation](src/bls_min_pk.mkt) uses 32-bit Montgomery digits for
 the base field, the quadratic/sextic/dodecic field tower, Jacobian point
 arithmetic, RFC 9380 SHA-256 XMD with simplified SWU and the G2 isogeny, and
-a two-pair optimal Ate Miller loop. For the final identity test it applies the squared Frobenius map and the 1,268-bit hard exponent, then checks membership in the nonzero sextic subfield. Execution
-time depends on public inputs. Signing, secret operations and multi-message
-aggregate verification are outside the implemented surface.
+a two-pair optimal Ate Miller loop. For the final identity test it factors three times the hard exponent into five powers of the sparse BLS curve parameter and two Frobenius maps, then checks membership in the nonzero sextic subfield. Cubing preserves the identity decision in the prime-order target group. Execution time depends on public inputs. The package operates on public keys, messages and signatures.
 
 ## Reproduce
 

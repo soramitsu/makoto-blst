@@ -32,12 +32,16 @@ def verify():
     order = x**4 - x**2 + 1
     prime = (x - 1)**2 * order // 3 + x
     source = SOURCE.read_text()
-    hard = int.from_bytes(bytes(digits(source, "HARD_EXP")), "big")
+    hard = (prime**4 - prime**2 + 1) // order
+    assert order % 3 != 0
+    assert 3 * hard == 3 + (x - 1)**2 * (prime + x) * (prime**2 + x**2 - 1)
     assert hard * order == prime**4 - prime**2 + 1
     assert hard * (prime**2 + 1) * (prime**6 - 1) * order == prime**12 - 1
     omega, imag = fp2_power((1, 1), (prime**2 - 1) // 6, prime)
     assert imag == 0 and pow(omega, 3, prime) == prime - 1
-    for name, canonical in [("FROB_W", omega), ("FROB_V", omega**2)]:
+    re, im = fp2_power((1, 1), (prime - 1) // 6, prime)
+    for name, canonical in [("FROB_W", omega), ("FROB_V", omega**2),
+                            ("FROB_P_W_RE", re), ("FROB_P_W_IM", im)]:
         words = digits(source, name)
         assert len(words) == 12 and all(0 <= w < 2**32 for w in words)
         actual = sum(w << (32*i) for i, w in enumerate(words))
