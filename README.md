@@ -56,3 +56,9 @@ and isogeny constants follow zkcrypto/bls12_381, with its
 runs on the checked native backend. TODO: prove field bounds and point/pairing
 correctness, obtain independent review and measure portable SIMD improvements
 against the same vectors as the toolchain adds vector operations.
+
+### Aggregates over grouped digests
+
+`bls_min_pk::verify_groups` verifies an aggregate signature over one or more distinct 32-byte digests. `lengths` gives the number of consecutive 48-byte compressed keys for each digest. Each group must contain distinct valid keys with a non-identity sum. The same admitted key may sign different digests. The verifier accumulates the Miller products for all message groups and the signature, then checks the final exponent once.
+
+The Rust reference in `conformance/groups/reference.rs` uses Iroha's production verifier on timeout-signing digests. Compile it with the `iroha_crypto` and `iroha_sumeragi` crates of the Iroha revision being tested. Run `python3 conformance/groups/compare.py --kamotsu "$KAMOTSU" --rust-reference "$REFERENCE"` for valid and invalid certificates, including a key signing two digests and 21 distinct timeout groups.

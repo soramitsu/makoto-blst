@@ -1543,6 +1543,36 @@ fn same_key(keys: &[u8], at: usize, before: usize) -> bool {
     true
 }
 
+fn sum_keys(keys: &[u8], start: usize, end: usize) -> Option<G1> {
+    let mut total = g1_infinity();
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        let mut j = start;
+        while j < i
+            decreases i - j
+        {
+            if same_key(&keys, i, j) {
+                return None;
+            }
+            j += 48;
+        }
+        let key = match decompress_key(&keys, i) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        total = g1_add(total, key);
+        i += 48;
+    }
+    if total.z == ZERO {
+        return None;
+    }
+    Some(g1_affine(total))
+}
+
 pub fn verify_aggregate(
     keys: &[u8],
     key_bytes: usize,
@@ -1552,32 +1582,9 @@ pub fn verify_aggregate(
     if key_bytes == 0 || key_bytes > keys.len() || key_bytes % 48 != 0 {
         return false;
     }
-    let mut total = g1_infinity();
-    let mut i: usize = 0;
-    while i < key_bytes
-        decreases key_bytes - i
-    {
-        let mut j: usize = 0;
-        while j < i
-            decreases i - j
-        {
-            if same_key(&keys, i, j) {
-                return false;
-            }
-            j += 48;
-        }
-        let key = match decompress_key(&keys, i) {
-            Some(v) => v,
-            None => {
-                return false;
-            }
-        };
-        total = g1_add(total, key);
-        i += 48;
-    }
-    if total.z == ZERO {
-        return false;
-    }
+    let key = match sum_keys(&keys, 0, key_bytes) {
+        Some(point) => point, None => { return false; }
+    };
     let sig = match decompress_signature(&signature) {
         Some(v) => v,
         None => {
@@ -1592,7 +1599,7 @@ pub fn verify_aggregate(
             return false;
         }
     };
-    pairing_matches(g1_affine(total), h, sig)
+    pairing_matches(key, h, sig)
 }
 
 pub fn verify(
@@ -1692,4 +1699,92 @@ fn hash_to_curve_consumes_only_the_initialized_prefix() {
     let signature = [0u8; 96];
     let rejected = verify_prefix(&key, &buffer, buffer.len() + 1, &signature, &dst, &aug);
     assert !rejected;
+}
+
+// Keep each group's unexponentiated pairing product until all groups and the
+// negated generator term have been multiplied. The final exponent is shared.
+fn miller(p: G1, q: G2) -> Fp12 {
+    let mut running = q;
+    let mut value = f12_one();
+    let x = 0xd201000000010000u64;
+    let mut bit: usize = 63;
+    while bit > 0 decreases bit {
+        bit -= 1;
+        let double_line = tangent(&mut running);
+        value = f12_mul(f12_sq(value), evaluate(double_line, p));
+        if ((x >> (bit as u32)) & 1) != 0 {
+            let add_line = chord(&mut running, q);
+            value = f12_mul(value, evaluate(add_line, p));
+        }
+    }
+    value
+}
+
+fn same_digest(data: &[u8], a: usize, b: usize) -> bool {
+    let mut i: usize = 0;
+    while i < 32 decreases 32 - i {
+        if data[a + i] != data[b + i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn verify_groups(
+    keys: &[u8], key_bytes: usize, lengths: &[usize], groups: usize,
+    digests: &[u8], digest_bytes: usize, signature: &[u8; 96],
+) -> bool {
+    if groups == 0 || groups > lengths.len() || key_bytes > keys.len() || key_bytes % 48 != 0
+        || digest_bytes > digests.len() || digest_bytes % 32 != 0 || groups != digest_bytes / 32 {
+        return false;
+    }
+    let mut offset: usize = 0;
+    let mut group: usize = 0;
+    while group < groups decreases groups - group {
+        let count = lengths[group];
+        if count == 0 || count > (key_bytes - offset) / 48 { return false; }
+        let mut earlier: usize = 0;
+        while earlier < group decreases group - earlier {
+            if same_digest(&digests, 32 * group, 32 * earlier) { return false; }
+            earlier += 1;
+        }
+        offset += count * 48;
+        group += 1;
+    }
+    if offset != key_bytes { return false; }
+    let sig = match decompress_signature(&signature) { Some(point) => point, None => {return false;} };
+    let neg_generator = G1 { x: X_GEN, y: neg(Y_GEN), z: ONE };
+    let mut product = miller(neg_generator, sig);
+    let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let empty = b"";
+    offset = 0;
+    group = 0;
+    while group < groups decreases groups - group {
+        let end = offset + lengths[group] * 48;
+        let key = match sum_keys(&keys, offset, end) { Some(point) => point, None => {return false;} };
+        let mut digest = [0u8;32];
+        let mut i: usize = 0;
+        while i < 32 decreases 32 - i {
+            digest[i] = digests[32 * group + i];
+            i += 1;
+        }
+        let message = match hash_point(&digest, 32, &dst, &empty) { Some(point) => point, None => {return false;} };
+        product = f12_mul(product, miller(key, message));
+        offset = end;
+        group += 1;
+    }
+    final_is_one(product)
+}
+
+#[test]
+fn grouped_verification_refuses_inconsistent_extents_before_pairing() {
+    let keys = [0u8;96];
+    let lens = [1usize,1];
+    let digests = [7u8;64];
+    let signature = [0u8;96];
+    let empty = verify_groups(&keys, 0, &lens, 0, &digests, 0, &signature);
+    let short = verify_groups(&keys, 47, &lens, 1, &digests, 32, &signature);
+    let lengths = verify_groups(&keys, 48, &lens, 3, &digests, 64, &signature);
+    let span = verify_groups(&keys, 48, &lens, 1, &digests, 63, &signature);
+    let duplicate = verify_groups(&keys, 96, &lens, 2, &digests, 64, &signature);
+    assert !empty && !short && !lengths && !span && !duplicate;
 }

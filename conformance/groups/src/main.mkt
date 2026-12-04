@@ -1,0 +1,76 @@
+fn fill(out: &mut [u8], n: usize) -> bool
+    uses io
+{
+    if n > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+fn main() -> u8
+    uses io
+{
+    let mut rows: usize = 0;
+    while rows < 1024
+        decreases 1024 - rows
+    {
+        let groups = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 0;
+            }
+        };
+        if groups > 31 {
+            return 1;
+        }
+        let mut sizes = [0usize; 31];
+        let mut key_bytes: usize = 0;
+        let mut g: usize = 0;
+        while g < groups
+            decreases groups - g
+        {
+            let size = match read_byte() {
+                Some(v) => v as usize,
+                None => {
+                    return 2;
+                }
+            };
+            sizes[g] = size;
+            key_bytes += size * 48;
+            g += 1;
+        }
+        let mut keys = [0u8; 1488];
+        let mut digests = [0u8; 992];
+        let mut sig = [0u8; 96];
+        let a = fill(&mut keys, key_bytes);
+        let b = fill(&mut digests, groups * 32);
+        let c = fill(&mut sig, 96);
+        if !a || !b || !c {
+            return 3;
+        }
+        let valid = bls_min_pk::verify_groups(
+            &keys,
+            key_bytes,
+            &sizes,
+            groups,
+            &digests,
+            groups * 32,
+            &sig,
+        );
+        print_uint(if valid { 1 } else { 0 });
+        println();
+        rows += 1;
+    }
+    4
+}

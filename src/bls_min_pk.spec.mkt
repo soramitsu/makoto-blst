@@ -28,3 +28,12 @@ pub fn verify_prefix(
     dst: &[u8],
     augmentation: &[u8],
 ) -> bool;
+
+/// Verify one aggregate over groups of PoP-admitted keys. Each group signs one distinct
+/// 32-byte digest. Group lengths count compressed G1 keys in the used key prefix.
+/// Repeated keys within a group and identity group sums are rejected. A key can sign
+/// more than one distinct digest. The caller authenticates the membership of each group.
+pub fn verify_groups(
+    keys: &[u8], key_bytes: usize, lengths: &[usize], groups: usize,
+    digests: &[u8], digest_bytes: usize, signature: &[u8; 96],
+) -> bool;
