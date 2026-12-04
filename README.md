@@ -4,6 +4,7 @@ This Kamotsu package implements public verification for the minimal-public-key
 variant of BLS12-381. The native executable compiles from Makoto source. Its
 only runtime library dependency is the Makoto SHA-256 implementation.
 
+- `bls_min_pk::valid_key(key)` checks the compressed 48-byte G1 public key for canonical encoding, nonidentity and prime-subgroup membership.
 - `bls_min_pk::verify_aggregate(keys, key_bytes, digest, signature)` checks
   a common 32-byte message under the IETF proof-of-possession signature domain
   `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. Supply independently

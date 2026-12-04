@@ -1829,3 +1829,17 @@ fn grouped_verification_refuses_inconsistent_extents_before_pairing() {
     let duplicate = verify_groups(&keys, 96, &lens, 2, &digests, 64, &signature);
     assert !empty && !short && !lengths && !span && !duplicate;
 }
+
+pub fn valid_key(key: &[u8; 48]) -> bool {
+    let point = decompress_key(&key, 0);
+    point != None
+}
+#[test]
+fn public_key_admission_refuses_infinity_and_uncompressed_inputs() {
+    let mut infinity = [0u8; 48];
+    infinity[0] = 0xc0;
+    let identity = valid_key(&infinity);
+    let zero = [0u8; 48];
+    let uncompressed = valid_key(&zero);
+    assert !identity && !uncompressed;
+}

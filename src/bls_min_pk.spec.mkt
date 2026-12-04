@@ -37,3 +37,6 @@ pub fn verify_groups(
     keys: &[u8], key_bytes: usize, lengths: &[usize], groups: usize,
     digests: &[u8], digest_bytes: usize, signature: &[u8; 96],
 ) -> bool;
+
+/// Validate a canonical, nonidentity compressed G1 public key and its prime-order subgroup.
+pub fn valid_key(key: &[u8; 48]) -> bool;

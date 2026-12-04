@@ -71,7 +71,14 @@ def main():
         for row, decision in zip(vectors, result, strict=True):
             if decision != (b"1" if row[-1] else b"0"):
                 raise ValueError(f"{name} disagreed with {row[0]}")
-    print(f"Makoto and Rust blst 0.3.17 matched all {len(vectors)} expected decisions.")
+    keys = sorted({key for _, row, _, _, _ in vectors for key in row}
+                  | {bytes(48), bytes([192]) + bytes(47), bytes([128]) + bytes(47), bytes([255])*48})
+    key_cases = b"".join(b"\xff" + key for key in keys)
+    mk = subprocess.check_output([HERE / "target/debug/bls_vectors"], cwd=HERE, input=key_cases).splitlines()
+    stock = subprocess.check_output(rust, cwd=HERE, input=key_cases).splitlines()
+    if len(mk) != len(keys) or mk != stock or not {b"0", b"1"} <= set(mk):
+        raise ValueError("compressed public key admission disagreed with Rust key_validate")
+    print(f"Makoto and Rust blst 0.3.17 matched {len(vectors)} signatures and {len(keys)} compressed public keys.")
 
 
 if __name__ == "__main__":

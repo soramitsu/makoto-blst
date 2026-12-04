@@ -66,6 +66,12 @@ fn main() {
     let mut input = io::stdin().lock();
     let mut count = [0u8];
     while input.read(&mut count).unwrap() == 1 {
+        if count[0] == 255 {
+            let mut key = [0; 48];
+            input.read_exact(&mut key).unwrap();
+            println!("{}", u8::from(PublicKey::key_validate(&key).is_ok()));
+            continue;
+        }
         let mut keys = vec![0; usize::from(count[0]) * 48];
         let mut digest = [0; 32];
         let mut signature = [0; 96];

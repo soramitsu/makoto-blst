@@ -32,19 +32,30 @@ fn main() -> u8
                 return 0;
             }
         };
-        let n = 48 * (count as usize);
-        let mut keys = [0u8; 1488];
-        let mut msg = [0u8; 32];
-        let mut sig = [0u8; 96];
-        let a = fill(&mut keys, n);
-        let b = fill(&mut msg, 32);
-        let c = fill(&mut sig, 96);
-        if !a || !b || !c {
-            return 1;
+        if count == 255 {
+            let mut key = [0u8; 48];
+            let read = fill(&mut key, 48);
+            if !read {
+                return 1;
+            }
+            let valid = bls_min_pk::valid_key(&key);
+            print_uint(if valid { 1 } else { 0 });
+            println();
+        } else {
+            let n = 48 * (count as usize);
+            let mut keys = [0u8; 1488];
+            let mut msg = [0u8; 32];
+            let mut sig = [0u8; 96];
+            let a = fill(&mut keys, n);
+            let b = fill(&mut msg, 32);
+            let c = fill(&mut sig, 96);
+            if !a || !b || !c {
+                return 1;
+            }
+            let ok = bls_min_pk::verify_aggregate(&keys, n, &msg, &sig);
+            print_uint(if ok { 1 } else { 0 });
+            println();
         }
-        let ok = bls_min_pk::verify_aggregate(&keys, n, &msg, &sig);
-        print_uint(if ok { 1 } else { 0 });
-        println();
         cases += 1;
     }
     1
