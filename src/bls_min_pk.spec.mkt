@@ -7,6 +7,10 @@
 /// six-limb products to the canonical interval before equality comparisons.
 /// Fp2 products accept internal coefficient sums up to 2p. Each coefficient's
 /// two products share a Montgomery reduction, returning a canonical residue.
+/// Squaring (a+bi) uses (a+b)(a-b) and (2a)b with one reduction each.
+/// An immediate sum of two canonical inputs stays in [0,2p). No equality or
+/// encoding compares an unreduced result. Hash-to-G2 and decompression use
+/// variable-time addition chains and square roots on public inputs.
 pub fn verify_aggregate(
     keys: &[u8],
     key_bytes: usize,
@@ -62,6 +66,7 @@ pub fn valid_signature_point(signature: &[u8; 96]) -> bool;
 pub struct DecodedRoster {
     x: [u64; 372],
     y: [u64; 372],
+    commitment: [u8; 32],
     count: usize,
 }
 
@@ -93,3 +98,51 @@ pub fn verify_pair(
     second_augmentation: &[u8],
     dst: &[u8],
 ) -> [bool; 2];
+
+/// A block-sync batch holds up to 128 certificates and up to 128 distinct
+/// (certificate, digest group) terms. A roster has been checked by push_key
+/// and authenticated by its caller. All batch fields are private.
+pub struct CertificateBatch {
+    count: usize,
+    terms: usize,
+    offsets: [usize; 129],
+    keys: [u64; 1536],
+    digests: [u8; 4096],
+    signatures: [u8; 12288],
+    transcript: [u8; 32],
+}
+
+pub fn new_batch() -> CertificateBatch;
+
+/// Reserve one ordered false decision for a structurally rejected certificate.
+/// False means the batch is full and the input has not been consumed.
+pub fn batch_reject(batch: &mut CertificateBatch) -> bool;
+
+/// Enqueue one aggregate signature over one or more distinct 32-byte digests.
+/// Each group selects admitted keys by a little-endian, zero-padded 4-byte
+/// bitmap. False means capacity is exhausted and the caller must flush and retry.
+/// Invalid inputs within capacity occupy one rejected position.
+pub fn batch_groups(
+    batch: &mut CertificateBatch,
+    roster: &DecodedRoster,
+    bitmaps: &[u8],
+    digests: &[u8],
+    groups: usize,
+    signature: &[u8; 96],
+) -> bool;
+
+/// Verify queued certificates in insertion order. Unused result slots are
+/// false. The ordered transcript commits to each roster, group bitmap, digest
+/// and signature. SHA-256 under a separate domain supplies a 128-bit
+/// scalar per position. A zero draw or a failed product check triggers
+/// individual verification of every member. Successful batching has the usual probabilistic
+/// soundness of random-linear-combination verification in the random oracle model.
+pub fn verify_batch(batch: &CertificateBatch) -> BatchVerification;
+
+/// combined records a successful shared-pairing check. Singletons and
+/// individual fallback have combined=false, with decisions in input order.
+#[derive(Copy)]
+pub struct BatchVerification {
+    pub combined: bool,
+    pub decisions: [bool; 128],
+}

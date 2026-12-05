@@ -50,6 +50,12 @@ def verify():
     px = fp2_power((1, 1), (-(prime - 1) // 3) % (prime**2 - 1), prime)
     py = fp2_power((1, 1), (-(prime - 1) // 2) % (prime**2 - 1), prime)
     assert px[0] == 0
+    # The second SSWU x candidate has norm scaled by Norm(Z)^3 * Norm(u)^6.
+    # When the first norm is a nonsquare its exponentiation squares to -norm.
+    words = digits(source, "SQRT_MINUS_125")
+    assert len(words) == 6
+    root = sum(w << (64*i) for i, w in enumerate(words)) * pow(1 << 384, -1, prime) % prime
+    assert root * root % prime == (-125) % prime
     for name, canonical in [("WIDE_HIGH", 1 << 640), ("FROB_W", omega), ("FROB_V", omega**2),
                             ("FROB_P_W_RE", re), ("FROB_P_W_IM", im),
                             ("PSI_X_IM", px[1]), ("PSI_Y_RE", py[0]), ("PSI_Y_IM", py[1])]:

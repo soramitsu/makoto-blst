@@ -72,6 +72,15 @@ const TWICE_MODULUS: Fp = [
     0x96374f6c869759ae,
     0x340223d472ffcd34,
 ];
+// Montgomery encoding of sqrt(-Norm(Z)^3) for the public SSWU constant Z.
+const SQRT_MINUS_125: Fp = [
+    0xe4132bbd838cf70a,
+    0x01d769ac83772c19,
+    0xa83dd6e974c22e45,
+    0xbc8ec3e777b08dff,
+    0xc035c2042ecf5da3,
+    0x073929e97f0850bf,
+];
 const HALF: Fp = [
     0x1804000000015554,
     0x855000053ab00001,
@@ -726,10 +735,55 @@ fn inverse_sqrt_power(x: Fp) -> Fp {
     }
     fp_sq(power)
 }
+// For public nonzero x, maintain u*R² = a*x and v*R² = b*x modulo p.
+// Dividing a residue by two adds p when the representative is odd.
+fn half_words(x: Fp) -> Fp {
+    [
+        (x[0] >> 1) | (x[1] <<% 63),
+        (x[1] >> 1) | (x[2] <<% 63),
+        (x[2] >> 1) | (x[3] <<% 63),
+        (x[3] >> 1) | (x[4] <<% 63),
+        (x[4] >> 1) | (x[5] <<% 63),
+        x[5] >> 1,
+    ]
+}
+
+fn mod_half(x: Fp) -> Fp {
+    half_words(if (x[0] & 1) != 0 { add_words(x, MODULUS) } else { x })
+}
+
 fn inv(x: Fp) -> Fp {
-    let t = inverse_sqrt_power(x);
-    let u = fp_sq(t);
-    mul(fp_sq(u), x)
+    if x == ZERO {
+        return ZERO;
+    }
+    let mut u = x;
+    let mut v = MODULUS;
+    let mut a = R2;
+    let mut b = ZERO;
+    let mut left: usize = 764;
+    // An iteration halves the product u*v or makes it strictly smaller
+    // than half, so 2*381 steps suffice for the coprime inputs.
+    while left > 0
+        decreases left
+    {
+        if (u[0] & 1) == 0 {
+            u = half_words(u);
+            a = mod_half(a);
+        } else if (v[0] & 1) == 0 {
+            v = half_words(v);
+            b = mod_half(b);
+        } else if u == v {
+            return a;
+        } else if ge(u, v) {
+            u = half_words(diff(u, v));
+            a = mod_half(sub(a, b));
+        } else {
+            v = half_words(diff(v, u));
+            b = mod_half(sub(b, a));
+        }
+        left -= 1;
+    }
+    ZERO
 }
 fn sqrt(x: Fp) -> Option<Fp> {
     let y = mul(x, inverse_sqrt_power(x));
@@ -851,6 +905,10 @@ fn f2_sqrt(a: Fp2) -> Option<Fp2> {
             return None;
         }
     };
+    f2_root_with_norm(a, norm)
+}
+
+fn f2_root_with_norm(a: Fp2, norm: Fp) -> Option<Fp2> {
     // t is nonzero since b is nonzero. Euler's criterion gives
     // t*u² = +1 or -1. The second case gives the imaginary coordinate
     // first. The sign on the other coordinate ensures 2*x*y = b.
@@ -884,74 +942,9 @@ fn read_fp(bytes: &[u8], at: usize, flags: bool) -> Option<Fp> {
     if ge(v, MODULUS) { None } else { Some(mul(v, R2)) }
 }
 
-// In a square the 15 off-diagonal products occur twice. Accumulate one
-// triangle, double it, add the six diagonal squares, then reduce once.
+// The six-limb Montgomery product handles both equal and distinct inputs.
 fn fp_sq(a: Fp) -> Fp {
-    let mut t = [0u64; 12];
-    let mut i: usize = 0;
-    while i < 5
-        decreases 5 - i
-    {
-        let mut carry = 0u64;
-        let mut j = i + 1;
-        while j < 6
-            decreases 6 - j
-        {
-            let v = multiply_add(a[i], a[j], t[i + j], carry);
-            t[i + j] = v.low;
-            carry = v.high;
-            j += 1;
-        }
-        t[i + 6] = carry;
-        i += 1;
-    }
-    let mut top = 0u64;
-    i = 0;
-    while i < 12
-        decreases 12 - i
-    {
-        let w = t[i];
-        t[i] = (w <<% 1) | top;
-        top = w >> 63;
-        i += 1;
-    }
-    let mut carry = 0u64;
-    i = 0;
-    while i < 6
-        decreases 6 - i
-    {
-        let low = multiply_add(a[i], a[i], t[2 * i], carry);
-        t[2 * i] = low.low;
-        let high = t[2 * i + 1] +% low.high;
-        carry = if high < low.high { 1 } else { 0 };
-        t[2 * i + 1] = high;
-        i += 1;
-    }
-    let modulus = MODULUS;
-    let mut extra = 0u64;
-    i = 0;
-    while i < 6
-        decreases 6 - i
-    {
-        let q = t[i] *% MONT_INV;
-        let mut c = 0u64;
-        let mut j: usize = 0;
-        while j < 6
-            decreases 6 - j
-        {
-            let v = multiply_add(q, modulus[j], t[i + j], c);
-            t[i + j] = v.low;
-            c = v.high;
-            j += 1;
-        }
-        let hi = t[i + 6] +% c;
-        let next = hi +% extra;
-        extra = (if hi < c { 1u64 } else { 0u64 }) | (if next < hi { 1u64 } else { 0u64 });
-        t[i + 6] = next;
-        i += 1;
-    }
-    // a < 2p and 4p < R imply (a²+m*p)/R < 2p < R.
-    reduce_once([t[6], t[7], t[8], t[9], t[10], t[11]])
+    mul(a, a)
 }
 
 // Jacobian coordinates X/Z², Y/Z³. Z=0 represents infinity internally.
@@ -1131,8 +1124,9 @@ fn clear_cofactor(p: G2) -> G2 {
     // [x^2-x-1]P + [x-1]psi(P) + 2psi^2(P) = [h_eff]P.
     let xp = g2_times_x(p);
     let image = psi(p);
-    let leading = g2_times_x(g2_add(xp, image));
-    let tail = g2_add(g2_add(xp, image), p);
+    let pair = g2_add(xp, image);
+    let leading = g2_times_x(pair);
+    let tail = g2_add(pair, p);
     g2_add(g2_add(leading, g2_neg(tail)), psi(psi(g2_double(p))))
 }
 
@@ -1305,16 +1299,25 @@ fn map_g2(u: Fp2) -> Option<G2> {
     let den = if t == f2_zero() { f2_mul(a, z) } else { f2_neg(f2_mul(a, t)) };
     let mut x = f2_mul(f2_mul(b, f2_sum_unreduced(t, f2_one())), f2_inv(den));
     let gx = f2_add(f2_mul(f2_sum_unreduced(f2_sq(x), a), x), b);
-    let mut y = match f2_sqrt(gx) {
-        Some(v) => v,
+    // In Fp, p = 3 mod 4. n^((p+1)/4) squares to n or -n. In the
+    // second case g(x2) = g(x1) * (Z*u²)^3. Norm(Z)=5, hence multiplying
+    // the first candidate by sqrt(-125)*Norm(u)^3 gives sqrt(Norm(g(x2))).
+    let norm = plus(fp_sq(gx.a), fp_sq(gx.b));
+    let candidate = mul(norm, inverse_sqrt_power(norm));
+    let mut rhs = gx;
+    let mut norm_root = candidate;
+    if fp_sq(candidate) != norm {
+        let norm_u = plus(fp_sq(u.a), fp_sq(u.b));
+        let norm_u3 = mul(fp_sq(norm_u), norm_u);
+        norm_root = mul(mul(candidate, SQRT_MINUS_125), norm_u3);
+        x = f2_mul(x, zu2);
+        rhs = f2_mul(gx, f2_mul(zu2, f2_sq(zu2)));
+    }
+    let root = if rhs.b == ZERO { f2_sqrt(rhs) } else { f2_root_with_norm(rhs, norm_root) };
+    let mut y = match root {
+        Some(point) => point,
         None => {
-            x = f2_mul(x, zu2);
-            match f2_sqrt(f2_add(f2_mul(f2_sum_unreduced(f2_sq(x), a), x), b)) {
-                Some(v) => v,
-                None => {
-                    return None;
-                }
-            }
+            return None;
         }
     };
     if f2_sign(y) != f2_sign(u) {
@@ -1342,13 +1345,15 @@ fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> O
     };
     let u = Fp2 { a: field_from_wide(&uniform, 0), b: field_from_wide(&uniform, 64) };
     let v = Fp2 { a: field_from_wide(&uniform, 128), b: field_from_wide(&uniform, 192) };
-    let p = match map_g2(u) {
+    let first_map = map_g2(u);
+    let second_map = map_g2(v);
+    let p = match first_map {
         Some(pt) => pt,
         None => {
             return None;
         }
     };
-    let q = match map_g2(v) {
+    let q = match second_map {
         Some(pt) => pt,
         None => {
             return None;
@@ -1405,49 +1410,41 @@ struct Line {
     c: Fp2,
 }
 
-// Miller lines for the BLS12-381 M twist in Jacobian coordinates.
-// Algorithms 26 and 27 of ePrint 2010/354, as used by zkcrypto/bls12_381.
+// Homogeneous coordinates (X/Z,Y/Z) local to the Miller accumulator.
+// The tangent at (X,Y,Z) is proportional to
+// (3bZ²-Y²) + 3X²*x - 2YZ*y. The twist has b=4(1+i).
 fn tangent(r: &mut G2) -> Line {
-    let xx = f2_sq(r.x);
     let yy = f2_sq(r.y);
-    let yyyy = f2_sq(yy);
-    let s0 = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(yy, r.x)), xx), yyyy);
-    let s = f2_add(s0, s0);
-    let m = f2_add(f2_add(xx, xx), xx);
-    let m2 = f2_sq(m);
     let zz = f2_sq(r.z);
-    let mx = f2_add(r.x, m);
-    r.x = f2_sub(f2_sub(m2, s), s);
-    r.z = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(r.z, r.y)), yy), zz);
-    let two = f2_add(yyyy, yyyy);
-    let four = f2_add(two, two);
-    r.y = f2_sub(f2_mul(f2_sub(s, r.x), m), f2_add(four, four));
-    let mzz = f2_mul(m, zz);
-    let yy2 = f2_add(yy, yy);
-    let lc = f2_sub(f2_sub(f2_sub(f2_sq(mx), xx), m2), f2_add(yy2, yy2));
-    let ly = f2_mul(r.z, zz);
-    Line { y: f2_add(ly, ly), x: f2_neg(f2_add(mzz, mzz)), c: lc }
+    let triple_z = f2_add(f2_add(zz, zz), zz);
+    let b = xi(triple_z);
+    let twice = f2_add(b, b);
+    let e = f2_add(twice, twice);
+    let f = f2_add(f2_add(e, e), e);
+    let h = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(r.y, r.z)), yy), zz);
+    let xx = f2_sq(r.x);
+    let g = f2_add(yy, f);
+    let ghalf = Fp2 { a: mod_half(g.a), b: mod_half(g.b) };
+    let esq = f2_sq(e);
+    let xy = f2_mul(r.x, r.y);
+    let xyhalf = Fp2 { a: mod_half(xy.a), b: mod_half(xy.b) };
+    r.x = f2_mul(xyhalf, f2_sub(yy, f));
+    r.y = f2_sub(f2_sq(ghalf), f2_add(f2_add(esq, esq), esq));
+    r.z = f2_mul(yy, h);
+    Line { y: f2_neg(h), x: f2_add(f2_add(xx, xx), xx), c: f2_sub(e, yy) }
 }
 
 fn chord(r: &mut G2, q: G2) -> Line {
-    let zz = f2_sq(r.z);
-    let yy = f2_sq(q.y);
-    let t0 = f2_mul(zz, q.x);
-    let t1 = f2_mul(f2_sub(f2_sub(f2_sq(f2_sum_unreduced(q.y, r.z)), yy), zz), zz);
-    let h = f2_sub(t0, r.x);
-    let h2 = f2_sq(h);
-    let two = f2_add(h2, h2);
-    let four = f2_add(two, two);
-    let j = f2_mul(four, h);
-    let slope = f2_sub(f2_sub(t1, r.y), r.y);
-    let sx = f2_mul(slope, q.x);
-    let v = f2_mul(four, r.x);
-    r.x = f2_sub(f2_sub(f2_sub(f2_sq(slope), j), v), v);
-    r.z = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(r.z, h)), zz), h2);
-    let yj = f2_mul(r.y, j);
-    r.y = f2_sub(f2_mul(f2_sub(v, r.x), slope), f2_add(yj, yj));
-    let cross = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(q.y, r.z)), yy), f2_sq(r.z));
-    Line { y: f2_add(r.z, r.z), x: f2_neg(f2_add(slope, slope)), c: f2_sub(f2_add(sx, sx), cross) }
+    let dy = f2_sub(r.y, f2_mul(q.y, r.z));
+    let dx = f2_sub(r.x, f2_mul(q.x, r.z));
+    let d2 = f2_sq(dx);
+    let d3 = f2_mul(dx, d2);
+    let xscaled = f2_mul(r.x, d2);
+    let h = f2_sub(f2_add(d3, f2_mul(r.z, f2_sq(dy))), f2_add(xscaled, xscaled));
+    r.x = f2_mul(dx, h);
+    r.y = f2_sub(f2_mul(dy, f2_sub(xscaled, h)), f2_mul(d3, r.y));
+    r.z = f2_mul(r.z, d3);
+    Line { y: dx, x: f2_neg(dy), c: f2_sub(f2_mul(dy, q.x), f2_mul(dx, q.y)) }
 }
 
 // v^3 = xi. In a Miller line the two sextic coefficients are
@@ -1573,20 +1570,86 @@ fn cyclotomic_square(z: Fp12) -> Fp12 {
     }
 }
 
-fn cyclotomic_pow_x(z: Fp12) -> Fp12 {
-    let magnitude = 0xd201000000010000u64;
-    let mut out = z;
-    let mut bit: usize = 63;
-    while bit > 0
-        decreases bit
+// Karabina compression retains the coefficients of w², w⁴, w and w⁵.
+// Their squares depend only on these same four coefficients.
+#[derive(Copy)]
+struct Compressed {
+    g1: Fp2,
+    g2: Fp2,
+    g3: Fp2,
+    g5: Fp2,
+}
+
+fn compressed_squares(start: Compressed, count: usize) -> Compressed {
+    let mut z = start;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
     {
-        bit -= 1;
-        out = cyclotomic_square(out);
-        if ((magnitude >> (bit as u32)) & 1) != 0 {
-            out = f12_mul(out, z);
-        }
+        let b = fp4_square(z.g3, z.g2);
+        let c = fp4_square(z.g1, z.g5);
+        z = Compressed {
+            g1: triple_minus_twice(b.re, z.g1),
+            g2: triple_minus_twice(c.re, z.g2),
+            g3: triple_plus_twice(xi(c.im), z.g3),
+            g5: triple_plus_twice(b.im, z.g5),
+        };
+        i += 1;
     }
-    f12_conjugate(out)
+    z
+}
+
+// Theorem 3.1 of ePrint 2010/542. When g3 and g2 vanish the input is
+// unity, so use a unit denominator which also preserves the shared inverse.
+fn compression_denominator(z: Compressed) -> Fp2 {
+    if z.g3 == f2_zero() {
+        return if z.g2 == f2_zero() { f2_one() } else { z.g2 };
+    }
+    let twice = f2_add(z.g3, z.g3);
+    f2_add(twice, twice)
+}
+
+fn decompress_cyclotomic(z: Compressed, inverse: Fp2) -> Fp12 {
+    let numerator = if z.g3 == f2_zero() {
+        let product = f2_mul(z.g1, z.g5);
+        f2_add(product, product)
+    } else {
+        f2_add(xi(f2_sq(z.g5)), triple_minus_twice(f2_sq(z.g1), z.g2))
+    };
+    let g4 = f2_mul(numerator, inverse);
+    let cross = f2_mul(z.g2, z.g1);
+    let difference = f2_sub(f2_sq(g4), cross);
+    let g0 = f2_add(
+        f2_one(),
+        xi(f2_add(f2_sub(f2_add(difference, difference), cross), f2_mul(z.g3, z.g5))),
+    );
+    Fp12 { a: Fp6 { a: g0, b: z.g1, c: z.g2 }, b: Fp6 { a: z.g3, b: g4, c: z.g5 } }
+}
+
+fn cyclotomic_pow_x(z: Fp12) -> Fp12 {
+    // The set bits are 16, 48, 57, 60, 62, 63. Share one Fp2 inversion
+    // among the first three powers. Compute the six remaining squares in
+    // full coordinates, where successive powers are only 1--3 bits apart.
+    let base = Compressed { g1: z.a.b, g2: z.a.c, g3: z.b.a, g5: z.b.c };
+    let a = compressed_squares(base, 16);
+    let b = compressed_squares(a, 32);
+    let c = compressed_squares(b, 9);
+    let da = compression_denominator(a);
+    let db = compression_denominator(b);
+    let dc = compression_denominator(c);
+    let dab = f2_mul(da, db);
+    let inverse = f2_inv(f2_mul(dab, dc));
+    let iab = f2_mul(inverse, dc);
+    let p16 = decompress_cyclotomic(a, f2_mul(iab, db));
+    let p48 = decompress_cyclotomic(b, f2_mul(iab, da));
+    let p57 = decompress_cyclotomic(c, f2_mul(inverse, dab));
+    let p60 = cyclotomic_square(cyclotomic_square(cyclotomic_square(p57)));
+    let p62 = cyclotomic_square(cyclotomic_square(p60));
+    let p63 = cyclotomic_square(p62);
+    let low = f12_mul(p16, p48);
+    let mid = f12_mul(p57, p60);
+    let high = f12_mul(p62, p63);
+    f12_conjugate(f12_mul(f12_mul(low, mid), high))
 }
 
 fn final_is_one(f: Fp12) -> bool {
@@ -1604,6 +1667,39 @@ fn final_is_one(f: Fp12) -> bool {
     f12_mul(factor, f12_mul(cyclotomic_square(g), g)) == f12_one()
 }
 
+// Multiply two sparse Miller lines first. The product has its w coefficient
+// zero; five Fp2 products suffice to multiply the remaining w*v,w*v² terms
+// by a general Fp6 coefficient.
+fn f6_mul_no_constant(a: Fp6, d: Fp2, e: Fp2) -> Fp6 {
+    let bd = f2_mul(a.b, d);
+    let ce = f2_mul(a.c, e);
+    let sum = f2_mul(f2_sum_unreduced(a.b, a.c), f2_sum_unreduced(d, e));
+    Fp6 {
+        a: xi(f2_sub(f2_sub(sum, bd), ce)),
+        b: f2_add(f2_mul(a.a, d), xi(ce)),
+        c: f2_add(bd, f2_mul(a.a, e)),
+    }
+}
+
+fn mul_two_lines(f: Fp12, l: Line, p: G1, k: Line, q: G1) -> Fp12 {
+    let u = scale(l.x, p.x);
+    let v = scale(l.y, p.y);
+    let x = scale(k.x, q.x);
+    let y = scale(k.y, q.y);
+    let cc = f2_mul(l.c, k.c);
+    let ux = f2_mul(u, x);
+    let vy = f2_mul(v, y);
+    let cx = f2_sub(f2_sub(f2_mul(f2_sum_unreduced(l.c, u), f2_sum_unreduced(k.c, x)), cc), ux);
+    let cy = f2_sub(f2_sub(f2_mul(f2_sum_unreduced(l.c, v), f2_sum_unreduced(k.c, y)), cc), vy);
+    let xy = f2_sub(f2_sub(f2_mul(f2_sum_unreduced(u, v), f2_sum_unreduced(x, y)), ux), vy);
+    let a = Fp6 { a: f2_add(cc, xi(vy)), b: cx, c: ux };
+    let ab = Fp6 { a: a.a, b: f2_add(cx, cy), c: f2_add(ux, xy) };
+    let ac = f6_mul(f.a, a);
+    let bd = f6_mul_no_constant(f.b, cy, xy);
+    let cross = f6_mul(f6_add(f.a, f.b), ab);
+    Fp12 { a: f6_add(ac, times_v(bd)), b: f6_sub(f6_sub(cross, ac), bd) }
+}
+
 fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
     let gen = G1 { x: X_GEN, y: neg(Y_GEN), z: ONE };
     let mut u = h;
@@ -1618,11 +1714,11 @@ fn pairing_matches(p: G1, h: G2, sig: G2) -> bool {
         f = f12_sq(f);
         let l = tangent(&mut u);
         let k = tangent(&mut v);
-        f = mul_line(mul_line(f, l, p), k, gen);
+        f = mul_two_lines(f, l, p, k, gen);
         if ((x >> (bit as u32)) & 1) != 0 {
             let ln = chord(&mut u, h);
             let kn = chord(&mut v, sig);
-            f = mul_line(mul_line(f, ln, p), kn, gen);
+            f = mul_two_lines(f, ln, p, kn, gen);
         }
     }
     // BLS x is negative. Conjugation fixes unity, so the test for unity
@@ -1692,7 +1788,7 @@ pub fn verify_aggregate(
 }
 
 pub fn empty_roster() -> DecodedRoster {
-    DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 0 }
+    DecodedRoster { x: [0u64; 372], y: [0u64; 372], commitment: [0u8; 32], count: 0 }
 }
 
 fn decoded_point(roster: &DecodedRoster, seat: usize) -> G1 {
@@ -1741,23 +1837,21 @@ pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool {
         roster.y[at + 1] = point.y[i] >> 32;
         i += 1;
     }
+    let mut commitment = sha2::new();
+    sha2::update(&mut commitment, &roster.commitment);
+    sha2::update(&mut commitment, &key);
+    roster.commitment = sha2::finalize(&commitment);
     roster.count += 1;
     true
 }
 
-pub fn verify_selected(
-    roster: &DecodedRoster,
-    bitmap: &[u8],
-    used: usize,
-    digest: &[u8; 32],
-    signature: &[u8; 96],
-) -> bool {
+fn selected_key(roster: &DecodedRoster, bitmap: &[u8], used: usize) -> Option<G1> {
     let n = roster.count;
     if n == 0 || n > 31 || used != (n + 7) / 8 || used > bitmap.len() {
-        return false;
+        return None;
     }
     if n % 8 != 0 && bitmap[used - 1] >> ((n % 8) as u32) != 0 {
-        return false;
+        return None;
     }
     let mut total = g1_infinity();
     let mut i: usize = 0;
@@ -1770,9 +1864,22 @@ pub fn verify_selected(
         i += 1;
     }
     if total.z == ZERO {
-        return false;
+        return None;
     }
-    verify_common_key(g1_affine(total), &digest, &signature)
+    Some(g1_affine(total))
+}
+
+pub fn verify_selected(
+    roster: &DecodedRoster,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    match selected_key(&roster, &bitmap, used) {
+        Some(key) => verify_common_key(key, &digest, &signature),
+        None => false,
+    }
 }
 
 fn verify_common_key(key: G1, digest: &[u8; 32], signature: &[u8; 96]) -> bool {
@@ -1845,6 +1952,23 @@ fn frobenius_squared_cycles_and_conjugates_the_quadratic_extension() {
     let fast_square = cyclotomic_square(cyclotomic);
     let dense_square = f12_sq(cyclotomic);
     assert fast_square == dense_square;
+    let compressed = Compressed {
+        g1: cyclotomic.a.b,
+        g2: cyclotomic.a.c,
+        g3: cyclotomic.b.a,
+        g5: cyclotomic.b.c,
+    };
+    let projected = compressed_squares(compressed, 1);
+    let reconstructed = decompress_cyclotomic(
+        projected,
+        f2_inv(compression_denominator(projected)),
+    );
+    assert reconstructed == dense_square;
+    let zero = f2_zero();
+    let unit = Compressed { g1: zero, g2: zero, g3: zero, g5: zero };
+    let recovered_unit = decompress_cyclotomic(unit, compression_denominator(unit));
+    let full_one = f12_one();
+    assert recovered_unit == full_one;
     let point = G1 { x: FOUR, y: ONE, z: ONE };
     let line = Line { c: x.a.a, x: x.a.b, y: x.b.c };
     let dense = Fp12 {
@@ -1854,6 +1978,9 @@ fn frobenius_squared_cycles_and_conjugates_the_quadratic_extension() {
     let sparse_product = mul_line(x, line, point);
     let dense_product = f12_mul(x, dense);
     assert sparse_product == dense_product;
+    let two_lines = mul_two_lines(x, line, point, line, point);
+    let separate_lines = mul_line(sparse_product, line, point);
+    assert two_lines == separate_lines;
     let p_then_p = frobenius(frobenius(x));
     let p2 = frobenius_squared(x);
     assert (p_then_p == p2);
@@ -1883,6 +2010,11 @@ fn basic_field_arithmetic() {
     let canonical_product = fp_sq(canonical);
     let independent = mul(twice, add_words(largest, largest));
     assert lazy_product == independent && lazy_product == canonical_product;
+    let boundary_inverse = inv(largest);
+    let large_one = mul(largest, boundary_inverse);
+    let zero_inverse = inv(ZERO);
+    let one_inverse = inv(ONE);
+    assert large_one == ONE && zero_inverse == ZERO && one_inverse == ONE;
     let combined = product_sum(largest, largest, largest, largest);
     let separate = mul(largest, largest);
     let expected_sum = plus(separate, separate);
@@ -2177,4 +2309,759 @@ pub fn verify_pair(
         &second_augmentation,
     );
     [first, second]
+}
+
+pub fn new_batch() -> CertificateBatch {
+    let tag = b"iroha/bls/certificate-batch/v1";
+    CertificateBatch {
+        count: 0,
+        terms: 0,
+        offsets: [0usize; 129],
+        keys: [0u64; 1536],
+        digests: [0u8; 4096],
+        signatures: [0u8; 12288],
+        transcript: sha2::digest(&tag),
+    }
+}
+
+pub fn batch_reject(batch: &mut CertificateBatch) -> bool {
+    if batch.count >= 128 {
+        return false;
+    }
+    batch.count += 1;
+    batch.offsets[batch.count] = batch.terms;
+    true
+}
+
+// The batch stores affine G1 x,y as twelve consecutive Montgomery words.
+// G2 uses six words for each of x.real, x.imag, y.real, y.imag, z.real, z.imag.
+fn store_key(words: &mut [u64], slot: usize, p: G1) {
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        words[12 * slot + i] = p.x[i];
+        words[12 * slot + 6 + i] = p.y[i];
+        i += 1;
+    }
+}
+
+fn load_key(words: &[u64], slot: usize) -> G1 {
+    let mut p = G1 { x: ZERO, y: ZERO, z: ONE };
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        p.x[i] = words[12 * slot + i];
+        p.y[i] = words[12 * slot + 6 + i];
+        i += 1;
+    }
+    p
+}
+
+fn store_g2(words: &mut [u64], slot: usize, p: G2) {
+    let at = 36 * slot;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        words[at + i] = p.x.a[i];
+        words[at + 6 + i] = p.x.b[i];
+        words[at + 12 + i] = p.y.a[i];
+        words[at + 18 + i] = p.y.b[i];
+        words[at + 24 + i] = p.z.a[i];
+        words[at + 30 + i] = p.z.b[i];
+        i += 1;
+    }
+}
+
+fn load_g2(words: &[u64], slot: usize) -> G2 {
+    let at = 36 * slot;
+    let mut p = g2_infinity();
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        p.x.a[i] = words[at + i];
+        p.x.b[i] = words[at + 6 + i];
+        p.y.a[i] = words[at + 12 + i];
+        p.y.b[i] = words[at + 18 + i];
+        p.z.a[i] = words[at + 24 + i];
+        p.z.b[i] = words[at + 30 + i];
+        i += 1;
+    }
+    p
+}
+
+pub fn batch_groups(
+    batch: &mut CertificateBatch,
+    roster: &DecodedRoster,
+    bitmaps: &[u8],
+    digests: &[u8],
+    groups: usize,
+    signature: &[u8; 96],
+) -> bool {
+    if batch.count >= 128 {
+        return false;
+    }
+    if groups == 0 || groups > 31 || groups > bitmaps.len() / 4 || groups > digests.len() / 32 {
+        return batch_reject(&mut batch);
+    }
+    if groups > 128 - batch.terms {
+        return false;
+    }
+    let width = (roster.count + 7) / 8;
+    let mut state = sha2::new();
+    sha2::update(&mut state, &batch.transcript);
+    let header = [batch.count as u8, groups as u8, roster.count as u8];
+    sha2::update(&mut state, &header);
+    sha2::update(&mut state, &roster.commitment);
+    let mut group: usize = 0;
+    while group < groups
+        decreases groups - group
+    {
+        let mut earlier: usize = 0;
+        while earlier < group
+            decreases group - earlier
+        {
+            if same_digest(&digests, earlier * 32, group * 32) {
+                return batch_reject(&mut batch);
+            }
+            earlier += 1;
+        }
+        let mut bitmap = [0u8; 4];
+        let mut i: usize = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            bitmap[i] = bitmaps[4 * group + i];
+            if i >= width && bitmap[i] != 0 {
+                return batch_reject(&mut batch);
+            }
+            i += 1;
+        }
+        let key = match selected_key(&roster, &bitmap, width) {
+            Some(p) => p,
+            None => {
+                return batch_reject(&mut batch);
+            }
+        };
+        let term = batch.terms + group;
+        store_key(&mut batch.keys, term, key);
+        let mut digest = [0u8; 32];
+        i = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            digest[i] = digests[32 * group + i];
+            batch.digests[32 * term + i] = digest[i];
+            i += 1;
+        }
+        sha2::update(&mut state, &bitmap);
+        sha2::update(&mut state, &digest);
+        group += 1;
+    }
+    sha2::update(&mut state, &signature);
+    batch.transcript = sha2::finalize(&state);
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        batch.signatures[96 * batch.count + i] = signature[i];
+        i += 1;
+    }
+    batch.terms += groups;
+    batch.count += 1;
+    batch.offsets[batch.count] = batch.terms;
+    true
+}
+
+fn batch_weight(root: &[u8; 32], index: usize) -> [u8; 16] {
+    let tag = b"iroha/bls/certificate-weight/v1";
+    let mut hash = sha2::new();
+    let position = [index as u8];
+    sha2::update(&mut hash, &tag);
+    sha2::update(&mut hash, &root);
+    sha2::update(&mut hash, &position);
+    let words = sha2::finalize(&hash);
+    let mut scalar = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        scalar[i] = words[i];
+        i += 1;
+    }
+    scalar
+}
+
+fn batch_sig(batch: &CertificateBatch, member: usize) -> [u8; 96] {
+    let mut sig = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        sig[i] = batch.signatures[96 * member + i];
+        i += 1;
+    }
+    sig
+}
+
+fn batch_digest(batch: &CertificateBatch, term: usize) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        digest[i] = batch.digests[32 * term + i];
+        i += 1;
+    }
+    digest
+}
+
+fn batch_individual(batch: &CertificateBatch, member: usize) -> bool {
+    let start = batch.offsets[member];
+    let end = batch.offsets[member + 1];
+    if start == end {
+        return false;
+    }
+    let signature = batch_sig(&batch, member);
+    if start + 1 == end {
+        let digest = batch_digest(&batch, start);
+        return verify_common_key(load_key(&batch.keys, start), &digest, &signature);
+    }
+    let sig = match decompress_signature(&signature) {
+        Some(p) => p,
+        None => {
+            return false;
+        }
+    };
+    let neg_gen = G1 { x: X_GEN, y: neg(Y_GEN), z: ONE };
+    let mut f = miller(neg_gen, sig);
+    let mut i = start;
+    while i < end
+        decreases end - i
+    {
+        let key = load_key(&batch.keys, i);
+        let term = match group_miller(key, &batch.digests, i) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        f = f12_mul(f, term);
+        i += 1;
+    }
+    final_is_one(f)
+}
+
+// Square the shared Fp12 accumulator once per bit, then apply all pairs' lines.
+fn batch_miller(keys: &[u64], points: &[u64], count: usize) -> bool {
+    let mut running = [0u64; 4644];
+    let mut i: usize = 0;
+    while i < count * 36
+        decreases count * 36 - i
+    {
+        running[i] = points[i];
+        i += 1;
+    }
+    let mut value = f12_one();
+    let x = 0xd201000000010000u64;
+    let mut bit: usize = 63;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        value = f12_sq(value);
+        i = 0;
+        while count - i >= 2
+            decreases count - i
+        {
+            let next = i + 1;
+            let mut left = load_g2(&running, i);
+            let mut right = load_g2(&running, next);
+            let p = load_key(&keys, i);
+            let q = load_key(&keys, next);
+            let l = tangent(&mut left);
+            let k = tangent(&mut right);
+            value = mul_two_lines(value, l, p, k, q);
+            if ((x >> (bit as u32)) & 1) != 0 {
+                let ln = chord(&mut left, load_g2(&points, i));
+                let kn = chord(&mut right, load_g2(&points, next));
+                value = mul_two_lines(value, ln, p, kn, q);
+            }
+            store_g2(&mut running, i, left);
+            store_g2(&mut running, next, right);
+            i += 2;
+        }
+        if i < count {
+            let mut r = load_g2(&running, i);
+            let p = load_key(&keys, i);
+            let line = tangent(&mut r);
+            value = mul_line(value, line, p);
+            if ((x >> (bit as u32)) & 1) != 0 {
+                let k = chord(&mut r, load_g2(&points, i));
+                value = mul_line(value, k, p);
+            }
+            store_g2(&mut running, i, r);
+        }
+    }
+    final_is_one(value)
+}
+
+// All bases and coefficients are public. The table lookup and the scalar
+// additions intentionally depend on the bits of a transcript-derived weight.
+fn batch_key_multiple(p: G1, r: &[u8; 16]) -> G1 {
+    let mut acc = g1_infinity();
+    let mut bit: usize = 0;
+    while bit < 128
+        decreases 128 - bit
+    {
+        acc = g1_double(acc);
+        if exp_bit(&r, bit) {
+            acc = g1_add_affine(acc, p);
+        }
+        bit += 1;
+    }
+    g1_affine(acc)
+}
+
+#[derive(Copy)]
+struct BatchTerm {
+    key: G1,
+    h: G2,
+}
+
+fn prepare_term(batch: &CertificateBatch, term: usize, r: &[u8; 16]) -> Option<BatchTerm> {
+    let digest = batch_digest(&batch, term);
+    let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let empty = b"";
+    match hash_point(&digest, 32, &dst, &empty) {
+        Some(h) => Some(BatchTerm {
+            key: batch_key_multiple(load_key(&batch.keys, term), &r),
+            h: h,
+        }),
+        None => None,
+    }
+}
+
+#[derive(Copy)]
+struct BatchMember {
+    first: BatchTerm,
+    sig: G2,
+    weight: [u8; 16],
+}
+
+fn prepare_member(batch: &CertificateBatch, i: usize) -> Option<BatchMember> {
+    let term = batch.offsets[i];
+    if term == batch.offsets[i + 1] {
+        return None;
+    }
+    let bytes = batch_sig(&batch, i);
+    let sig = match decompress_signature(&bytes) {
+        Some(p) => p,
+        None => {
+            return None;
+        }
+    };
+    let r = batch_weight(&batch.transcript, i);
+    if r == [0u8; 16] {
+        return None;
+    }
+    match prepare_term(&batch, term, &r) {
+        Some(first) => Some(BatchMember { first: first, sig: sig, weight: r }),
+        None => None,
+    }
+}
+
+struct BatchPoints {
+    keys: [u64; 1548],
+    points: [u64; 4644],
+    sigs: [u64; 4608],
+    weights: [u8; 2048],
+}
+
+fn store_member(
+    batch: &CertificateBatch,
+    table: &mut BatchPoints,
+    i: usize,
+    member: Option<BatchMember>,
+) -> bool {
+    let m = match member {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut term = batch.offsets[i];
+    let end = batch.offsets[i + 1];
+    store_key(&mut table.keys, term, m.first.key);
+    store_g2(&mut table.points, term, m.first.h);
+    store_g2(&mut table.sigs, i, m.sig);
+    let mut j: usize = 0;
+    while j < 16
+        decreases 16 - j
+    {
+        table.weights[16 * i + j] = m.weight[j];
+        j += 1;
+    }
+    term += 1;
+    while term < end
+        decreases end - term
+    {
+        let next = match prepare_term(&batch, term, &m.weight) {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        store_key(&mut table.keys, term, next.key);
+        store_g2(&mut table.points, term, next.h);
+        term += 1;
+    }
+    true
+}
+
+// q is an admitted, nonidentity affine signature; p is Jacobian.
+fn g2_add_affine(p: G2, q: G2) -> G2 {
+    if p.z == f2_zero() {
+        return q;
+    }
+    let zz = f2_sq(p.z);
+    let u = f2_mul(q.x, zz);
+    let s = f2_mul(q.y, f2_mul(p.z, zz));
+    if p.x == u {
+        return if p.y == s { g2_double(p) } else { g2_infinity() };
+    }
+    let h = f2_sub(u, p.x);
+    let hh = f2_sq(h);
+    let hhh = f2_mul(hh, h);
+    let delta = f2_sub(s, p.y);
+    let v = f2_mul(p.x, hh);
+    let x = f2_sub(f2_sub(f2_sq(delta), hhh), f2_add(v, v));
+    G2 { x: x, y: f2_sub(f2_mul(delta, f2_sub(v, x)), f2_mul(p.y, hhh)), z: f2_mul(p.z, h) }
+}
+
+// On the G2 prime subgroup, -psi(P) = [0xd201000000010000]P.
+// Split a public 128-bit weight into a 64-bit remainder and a quotient
+// of at most 65 bits. Each step divides the shifted remainder by radix.
+fn split_signature_weight(weights: &[u8], at: usize) -> [u64; 3] {
+    let radix = 0xd201000000010000u64;
+    let mut remainder = 0u64;
+    let mut low = 0u64;
+    let mut high = 0u64;
+    let mut bit: usize = 0;
+    while bit < 128
+        decreases 128 - bit
+    {
+        let digit = (weights[at + bit / 8] >> ((7 - bit % 8) as u32)) & 1;
+        let overflow = remainder >> 63;
+        remainder = (remainder <<% 1) | (digit as u64);
+        high = (high <<% 1) | (low >> 63);
+        low = low <<% 1;
+        if overflow != 0 || remainder >= radix {
+            remainder = remainder -% radix;
+            low |= 1;
+        }
+        bit += 1;
+    }
+    [remainder, low, high]
+}
+
+// A two-signature Pippenger window repeatedly adds the same two bases.
+// A joint bit table reuses the 15 subset sums across both decompositions.
+fn two_signature_sum(table: &BatchPoints) -> G2 {
+    let a = split_signature_weight(&table.weights, 0);
+    let b = split_signature_weight(&table.weights, 16);
+    let p = load_g2(&table.sigs, 0);
+    let q = load_g2(&table.sigs, 1);
+    let pp = g2_neg(psi(p));
+    let qq = g2_neg(psi(q));
+    let mut sums = [0u64; 576];
+    store_g2(&mut sums, 0, g2_infinity());
+    let mut width: usize = 1;
+    while width < 16
+        decreases 16 - width
+    {
+        let base = if width == 1 {
+            p
+        } else if width == 2 {
+            pp
+        } else if width == 4 {
+            q
+        } else {
+            qq
+        };
+        store_g2(&mut sums, width, base);
+        let mut i: usize = 1;
+        while i < width
+            decreases width - i
+        {
+            let pair = g2_add_affine(load_g2(&sums, i), base);
+            store_g2(&mut sums, width + i, pair);
+            i += 1;
+        }
+        width *= 2;
+    }
+    let mut acc = load_g2(&sums, (2 * a[2] + 8 * b[2]) as usize);
+    let mut bit: usize = 64;
+    while bit > 0
+        decreases bit
+    {
+        bit -= 1;
+        let shift = bit as u32;
+        let digit = ((a[0] >> shift) & 1)
+            | (((a[1] >> shift) & 1) << 1)
+            | (((b[0] >> shift) & 1) << 2)
+            | (((b[1] >> shift) & 1) << 3);
+        acc = g2_double(acc);
+        if digit != 0 {
+            acc = g2_add(acc, load_g2(&sums, digit as usize));
+        }
+    }
+    acc
+}
+
+// Unsigned-window Pippenger over independently admitted affine signatures.
+// Each bucket contains the sum of points with precisely that window digit.
+// Summing suffixes applies the digit without individual scalar multiplications.
+fn batch_signature_sum(table: &BatchPoints, n: usize) -> G2 {
+    if n == 2 {
+        return two_signature_sum(&table);
+    }
+    let width = if n < 4 {
+        1usize
+    } else if n < 16 {
+        2usize
+    } else if n < 64 {
+        3usize
+    } else {
+        5usize
+    };
+    let limit = 1usize << (width as u32);
+    let mut windows = (128 + width - 1) / width;
+    let mut total = g2_infinity();
+    while windows > 0
+        decreases windows
+    {
+        windows -= 1;
+        let shift = windows * width;
+        let mut doubles: usize = 0;
+        while doubles < width
+            decreases width - doubles
+        {
+            total = g2_double(total);
+            doubles += 1;
+        }
+        let mut buckets = [0u64; 1152];
+        let mut present = [false; 32];
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let octet = 15 - shift / 8;
+            let mut bits = table.weights[16 * i + octet] as usize;
+            if octet > 0 {
+                bits |= (table.weights[16 * i + octet - 1] as usize) << 8;
+            }
+            let digit = (bits >> ((shift % 8) as u32)) & (limit - 1);
+            if digit != 0 {
+                let mut value = load_g2(&table.sigs, i);
+                if present[digit] {
+                    value = g2_add_affine(load_g2(&buckets, digit), value);
+                }
+                store_g2(&mut buckets, digit, value);
+                present[digit] = true;
+            }
+            i += 1;
+        }
+        let mut sum = g2_infinity();
+        let mut digit = limit - 1;
+        while digit > 0
+            decreases digit
+        {
+            if present[digit] {
+                sum = g2_add(sum, load_g2(&buckets, digit));
+            }
+            total = g2_add(total, sum);
+            digit -= 1;
+        }
+    }
+    total
+}
+
+fn batch_product(batch: &CertificateBatch) -> bool {
+    let mut table = BatchPoints {
+        keys: [0u64; 1548],
+        points: [0u64; 4644],
+        sigs: [0u64; 4608],
+        weights: [0u8; 2048],
+    };
+    let mut i: usize = 0;
+    while batch.count - i >= 2
+        decreases batch.count - i
+    {
+        let next = i + 1;
+        let left = prepare_member(&batch, i);
+        let right = prepare_member(&batch, next);
+        let a = store_member(&batch, &mut table, i, left);
+        let b = store_member(&batch, &mut table, next, right);
+        if !a || !b {
+            return false;
+        }
+        i += 2;
+    }
+    if i < batch.count {
+        let last = prepare_member(&batch, i);
+        let ok = store_member(&batch, &mut table, i, last);
+        if !ok {
+            return false;
+        }
+    }
+    let weighted_sig = batch_signature_sum(&table, batch.count);
+    let mut n = batch.terms;
+    if weighted_sig.z != f2_zero() {
+        store_key(&mut table.keys, n, G1 { x: X_GEN, y: neg(Y_GEN), z: ONE });
+        store_g2(&mut table.points, n, g2_affine(weighted_sig));
+        n += 1;
+    }
+    batch_miller(&table.keys, &table.points, n)
+}
+
+pub fn verify_batch(batch: &CertificateBatch) -> BatchVerification {
+    let mut decisions = [false; 128];
+    let accepted = batch.count >= 2 && batch_product(&batch);
+    let mut i: usize = 0;
+    while i < batch.count
+        decreases batch.count - i
+    {
+        decisions[i] = accepted || batch_individual(&batch, i);
+        i += 1;
+    }
+    BatchVerification { combined: accepted, decisions: decisions }
+}
+
+// Independent SHA-256 transcript vector for the first two stock votes in
+// conformance/batch/reference.rs.
+#[test]
+fn batch_weights_are_bound_to_the_root_and_position() {
+    let root = [
+        188u8,
+        25u8,
+        171u8,
+        85u8,
+        172u8,
+        121u8,
+        27u8,
+        49u8,
+        199u8,
+        99u8,
+        168u8,
+        108u8,
+        233u8,
+        236u8,
+        253u8,
+        11u8,
+        156u8,
+        64u8,
+        181u8,
+        232u8,
+        188u8,
+        188u8,
+        135u8,
+        241u8,
+        152u8,
+        150u8,
+        228u8,
+        99u8,
+        231u8,
+        32u8,
+        22u8,
+        165u8,
+    ];
+    let weight0 = batch_weight(&root, 0);
+    assert weight0
+        == [
+            0xebu8,
+            0x5au8,
+            0xe2u8,
+            0x01u8,
+            0xb2u8,
+            0xfau8,
+            0x00u8,
+            0xefu8,
+            0xbeu8,
+            0x73u8,
+            0x25u8,
+            0x74u8,
+            0xdeu8,
+            0xcbu8,
+            0x5eu8,
+            0xe3u8,
+        ];
+    let weight1 = batch_weight(&root, 1);
+    assert weight1
+        == [
+            0x11u8,
+            0xf8u8,
+            0x2cu8,
+            0x51u8,
+            0xbcu8,
+            0x82u8,
+            0xc9u8,
+            0x84u8,
+            0x90u8,
+            0x33u8,
+            0x7bu8,
+            0x23u8,
+            0xf4u8,
+            0xfau8,
+            0x2cu8,
+            0xa1u8,
+        ];
+}
+
+#[test]
+fn batch_capacity_is_distinct_from_a_rejected_member() {
+    let mut batch = new_batch();
+    let roster = empty_roster();
+    let bitmap = [1u8; 4];
+    let digest = [0u8; 32];
+    let signature = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 128
+        decreases 128 - i
+    {
+        let queued = batch_groups(&mut batch, &roster, &bitmap, &digest, 1, &signature);
+        assert queued;
+        i += 1;
+    }
+    let extra = batch_reject(&mut batch);
+    assert !extra && batch.count == 128 && batch.terms == 0;
+    let mut full = new_batch();
+    // An existing 127-term batch cannot consume another two-group certificate.
+    full.terms = 127;
+    let maps = [1u8; 8];
+    let messages = [0u8; 64];
+    let added = batch_groups(&mut full, &roster, &maps, &messages, 2, &signature);
+    assert !added && full.count == 0 && full.terms == 127;
+}
+#[test]
+fn public_weight_split_keeps_the_65th_quotient_bit() {
+    let mut w = [0u8; 16];
+    let zero = split_signature_weight(&w, 0);
+    assert zero == [0u64; 3];
+    w[8] = 0xd2;
+    w[9] = 0x01;
+    w[13] = 0x01;
+    let exact = split_signature_weight(&w, 0);
+    assert exact == [0u64, 1u64, 0u64];
+    w[13] = 0;
+    w[14] = 255;
+    w[15] = 255;
+    let below = split_signature_weight(&w, 0);
+    assert below == [0xd20100000000ffffu64, 0, 0];
+    let max = [255u8; 16];
+    let full = split_signature_weight(&max, 0);
+    assert full == [0x2a80a932a94affffu64, 0x381204ca56cd56b5, 1];
 }

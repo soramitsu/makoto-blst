@@ -1,0 +1,134 @@
+fn fill(out: &mut [u8]) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        decreases out.len() - i
+    {
+        out[i] = match read_byte() {
+            Some(b) => b,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut roster = bls_min_pk::empty_roster();
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        let mut key = [0u8; 48];
+        let read = fill(&mut key);
+        let added = bls_min_pk::push_key(&mut roster, &key);
+        if !read || !added {
+            return 2;
+        }
+        i += 1;
+    }
+    let mut rows = [0u8; 16512];
+    let read = fill(&mut rows);
+    if !read {
+        return 1;
+    }
+    print_str("ready");
+    println();
+    let mut round: usize = 0;
+    while round < 65535
+        decreases 65535 - round
+    {
+        let n = match read_byte() {
+            Some(b) => b as usize,
+            None => {
+                return 0;
+            }
+        };
+        if n > 128 {
+            return 1;
+        }
+        let mut batch = bls_min_pk::new_batch();
+        let mut valid = true;
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            let selector = match read_byte() {
+                Some(b) => b,
+                None => {
+                    return 1;
+                }
+            };
+            if selector != 0 {
+                valid = false;
+            }
+            let at = 129 * i;
+            let mut bitmap = [0u8; 4];
+            bitmap[0] = if selector == 3 {
+                0u8
+            } else if selector == 4 {
+                (rows[at] <<% 1) & 15
+            } else {
+                rows[at]
+            };
+            let mut digest = [0u8; 32];
+            let from = if selector == 1 { 129 * ((i + 1) % 128) } else { at };
+            let mut j: usize = 0;
+            while j < 32
+                decreases 32 - j
+            {
+                digest[j] = rows[from + 1 + j];
+                j += 1;
+            }
+            let mut signature = [0u8; 96];
+            if selector == 2 {
+                signature[0] = 0xc0;
+            } else if selector == 6 {
+                signature[0] = 0x80;
+                signature[95] = 2;
+            } else if selector == 7 {
+                signature = [0xffu8; 96];
+            } else {
+                j = 0;
+                while j < 96
+                    decreases 96 - j
+                {
+                    let signed = if selector == 5 { 129 * (i ^ 1) } else { at };
+                    signature[j] = rows[signed + 33 + j];
+                    j += 1;
+                }
+            }
+            let queued = bls_min_pk::batch_groups(
+                &mut batch,
+                &roster,
+                &bitmap,
+                &digest,
+                1,
+                &signature,
+            );
+            if !queued {
+                return 3;
+            }
+            i += 1;
+        }
+        let checked = bls_min_pk::verify_batch(&batch);
+        if checked.combined != (n >= 2 && valid) {
+            return 6;
+        }
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            print_uint(if checked.decisions[i] { 1 } else { 0 });
+            i += 1;
+        }
+        println();
+        round += 1;
+    }
+    0
+}
