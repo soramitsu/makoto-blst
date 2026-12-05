@@ -1,4 +1,6 @@
 //! Verify the public conformance stream with the pinned Rust implementation.
+mod g2_cases;
+
 use blst::{
     BLST_ERROR,
     min_pk::{AggregateSignature, PublicKey, SecretKey, Signature},
@@ -59,6 +61,10 @@ fn emit_aggregates() -> io::Result<()> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--generate-g2") {
+        g2_cases::emit().unwrap();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--generate") {
         emit_aggregates().unwrap();
         return;

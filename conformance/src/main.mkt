@@ -24,12 +24,21 @@ fn cached_decision(keys: &[u8], n: usize, msg: &[u8; 32], sig: &[u8; 96]) -> boo
     let mut roster = bls_min_pk::empty_roster();
     let mut bits = [0u8; 4];
     let mut i: usize = 0;
-    while i < n decreases n - i {
+    while i < n
+        decreases n - i
+    {
         let mut key = [0u8; 48];
         let mut j: usize = 0;
-        while j < 48 decreases 48 - j { key[j] = keys[48 * i + j]; j += 1; }
+        while j < 48
+            decreases 48 - j
+        {
+            key[j] = keys[48 * i + j];
+            j += 1;
+        }
         let added = bls_min_pk::push_key(&mut roster, &key);
-        if !added { return false; }
+        if !added {
+            return false;
+        }
         bits[i / 8] |= 1u8 << ((i % 8) as u32);
         i += 1;
     }
@@ -50,7 +59,16 @@ fn main() -> u8
                 return 0;
             }
         };
-        if count == 255 {
+        if count == 254 {
+            let mut sig = [0u8; 96];
+            let read = fill(&mut sig, 96);
+            if !read {
+                return 1;
+            }
+            let valid = bls_min_pk::valid_signature_point(&sig);
+            print_uint(if valid { 1 } else { 0 });
+            println();
+        } else if count == 255 {
             let mut key = [0u8; 48];
             let read = fill(&mut key, 48);
             if !read {
@@ -71,7 +89,9 @@ fn main() -> u8
                 return 1;
             }
             let ok = bls_min_pk::verify_aggregate(&keys, n, &msg, &sig);
-            if cached_decision(&keys, count as usize, &msg, &sig) != ok { return 2; }
+            if cached_decision(&keys, count as usize, &msg, &sig) != ok {
+                return 2;
+            }
             print_uint(if ok { 1 } else { 0 });
             println();
         }

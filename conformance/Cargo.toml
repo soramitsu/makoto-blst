@@ -1,5 +1,6 @@
 [package]
 name = "bls-reference"
+default-run = "bls-reference"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -7,6 +8,10 @@ publish = false
 [[bin]]
 name = "bls-reference"
 path = "reference.rs"
+
+[[bin]]
+name = "pair-reference"
+path = "pairs/reference.rs"
 
 [dependencies]
 blst = "=0.3.17"

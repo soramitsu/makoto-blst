@@ -2,6 +2,11 @@
 /// The caller supplies distinct compressed G1 keys from an authenticated,
 /// proof-of-possession-admitted committee. key_bytes is the used prefix.
 /// The signature is a compressed G2 point. All inputs are public.
+/// Base-field coordinates must encode values strictly below the BLS12-381
+/// prime. Internally the verifier uses Montgomery radix 2^384 and reduces
+/// six-limb products to the canonical interval before equality comparisons.
+/// Fp2 products accept internal coefficient sums up to 2p. Each coefficient's
+/// two products share a Montgomery reduction, returning a canonical residue.
 pub fn verify_aggregate(
     keys: &[u8],
     key_bytes: usize,
@@ -34,12 +39,22 @@ pub fn verify_prefix(
 /// Repeated keys within a group and identity group sums are rejected. A key can sign
 /// more than one distinct digest. The caller authenticates the membership of each group.
 pub fn verify_groups(
-    keys: &[u8], key_bytes: usize, lengths: &[usize], groups: usize,
-    digests: &[u8], digest_bytes: usize, signature: &[u8; 96],
+    keys: &[u8],
+    key_bytes: usize,
+    lengths: &[usize],
+    groups: usize,
+    digests: &[u8],
+    digest_bytes: usize,
+    signature: &[u8; 96],
 ) -> bool;
 
 /// Validate a canonical, nonidentity compressed G1 public key and its prime-order subgroup.
 pub fn valid_key(key: &[u8; 48]) -> bool;
+
+/// A canonical, nonidentity compressed G2 point is admissible when it lies on the
+/// twist and psi(P) = [x]P for the signed BLS parameter x = -0xd201000000010000.
+/// This tests point admission only. See https://eprint.iacr.org/2022/352.
+pub fn valid_signature_point(signature: &[u8; 96]) -> bool;
 
 /// Canonical, distinct, nonidentity, prime-subgroup G1 keys in insertion order.
 /// The caller separately authenticates PoPs and the roster's assignment.
@@ -56,5 +71,25 @@ pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool;
 /// Verify an aggregate under exactly the selected previously decoded public keys.
 /// The bitmap is little-bit-order with exact width and zero spare bits; quorum
 /// and proof-of-possession admission are enforced by the consensus caller.
-pub fn verify_selected(roster: &DecodedRoster, bitmap: &[u8], used: usize,
-    digest: &[u8; 32], signature: &[u8; 96]) -> bool;
+pub fn verify_selected(
+    roster: &DecodedRoster,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool;
+
+/// Verify two independent min-pk signatures under one domain tag. Each
+/// decision uses its own key, message, signature and augmentation, in input
+/// order. A failed first verification still returns the second decision.
+pub fn verify_pair(
+    first_key: &[u8; 48],
+    first_message: &[u8],
+    first_signature: &[u8; 96],
+    first_augmentation: &[u8],
+    second_key: &[u8; 48],
+    second_message: &[u8],
+    second_signature: &[u8; 96],
+    second_augmentation: &[u8],
+    dst: &[u8],
+) -> [bool; 2];

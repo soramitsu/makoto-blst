@@ -32,6 +32,8 @@ def verify():
     order = x**4 - x**2 + 1
     prime = (x - 1)**2 * order // 3 + x
     source = SOURCE.read_text()
+    assert 8 * prime < 1 << 384
+    assert sum(w << (64*i) for i, w in enumerate(digits(source, "TWICE_MODULUS"))) == 2 * prime
     hard = (prime**4 - prime**2 + 1) // order
     assert order % 3 != 0
     assert 3 * hard == 3 + (x - 1)**2 * (prime + x) * (prime**2 + x**2 - 1)
@@ -40,11 +42,20 @@ def verify():
     omega, imag = fp2_power((1, 1), (prime**2 - 1) // 6, prime)
     assert imag == 0 and pow(omega, 3, prime) == prime - 1
     re, im = fp2_power((1, 1), (prime - 1) // 6, prime)
-    for name, canonical in [("FROB_W", omega), ("FROB_V", omega**2),
-                            ("FROB_P_W_RE", re), ("FROB_P_W_IM", im)]:
+    built = 13
+    for window in digits(source, "ROOT_WINDOWS"):
+        built = (built << (window >> 3)) + 2 * (window & 7) + 1
+    assert built * 2 == (prime - 3) // 4
+    # RFC 9380 G.3. Negative exponents reduce modulo the order of Fp2*.
+    px = fp2_power((1, 1), (-(prime - 1) // 3) % (prime**2 - 1), prime)
+    py = fp2_power((1, 1), (-(prime - 1) // 2) % (prime**2 - 1), prime)
+    assert px[0] == 0
+    for name, canonical in [("WIDE_HIGH", 1 << 640), ("FROB_W", omega), ("FROB_V", omega**2),
+                            ("FROB_P_W_RE", re), ("FROB_P_W_IM", im),
+                            ("PSI_X_IM", px[1]), ("PSI_Y_RE", py[0]), ("PSI_Y_IM", py[1])]:
         words = digits(source, name)
-        assert len(words) == 12 and all(0 <= w < 2**32 for w in words)
-        actual = sum(w << (32*i) for i, w in enumerate(words))
+        assert len(words) == 6 and all(0 <= w < 2**64 for w in words)
+        actual = sum(w << (64*i) for i, w in enumerate(words))
         assert actual == (canonical << 384) % prime
     print(f"BLS12-381 final exponent factors and Montgomery Frobenius roots agree ({hard.bit_length()} hard bits).")
 

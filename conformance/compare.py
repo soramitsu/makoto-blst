@@ -79,6 +79,20 @@ def main():
     if len(mk) != len(keys) or mk != stock or not {b"0", b"1"} <= set(mk):
         raise ValueError("compressed public key admission disagreed with Rust key_validate")
     print(f"Makoto and Rust blst 0.3.17 matched {len(vectors)} signatures and {len(keys)} compressed public keys.")
+    g2_generate = [*rust, "--generate-g2"] if args.reference else [*rust, "--", "--generate-g2"]
+    raw = subprocess.check_output(g2_generate, cwd=HERE, stdin=subprocess.DEVNULL)
+    if len(raw) != 51 * 97:
+        raise ValueError("expected 51 G2 admission cases; rebuild the pinned Rust reference")
+    # The first byte of each case is the Rust blst decision, independently
+    # checked against scalar multiplication by r on each decoded point.
+    expected = [str(raw[i]).encode() for i in range(0, len(raw), 97)]
+    if expected.count(b"1") != 16 or expected.count(b"0") != 35:
+        raise ValueError("unexpected Rust G2 point classifications")
+    stream = b"".join(b"\xfe" + raw[i + 1:i + 97] for i in range(0, len(raw), 97))
+    actual = subprocess.check_output([HERE / "target/debug/bls_vectors"], input=stream).splitlines()
+    if actual != expected:
+        raise ValueError("compressed G2 point admission disagreed with Rust blst")
+    print("G2 point admission matched Rust on 16 accepted and 35 rejected encodings.")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ variant of BLS12-381. The native executable compiles from Makoto source. Its
 only runtime library dependency is the Makoto SHA-256 implementation.
 
 - `bls_min_pk::valid_key(key)` checks the compressed 48-byte G1 public key for canonical encoding, nonidentity and prime-subgroup membership.
+- `bls_min_pk::valid_signature_point(signature)` checks the corresponding properties of a compressed 96-byte G2 point. The membership check compares the twist Frobenius image with multiplication by the signed BLS parameter.
 - `bls_min_pk::verify_aggregate(keys, key_bytes, digest, signature)` checks
   a common 32-byte message under the IETF proof-of-possession signature domain
   `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`. Supply independently
@@ -21,10 +22,10 @@ only runtime library dependency is the Makoto SHA-256 implementation.
 
 - `bls_min_pk::verify_prefix(key, buffer, used, signature, dst, augmentation)` verifies the supplied signature over the initialized prefix of a bounded input buffer. It rejects a prefix beyond the buffer.
 
-The [implementation](src/bls_min_pk.mkt) uses 32-bit Montgomery digits for
+The [implementation](src/bls_min_pk.mkt) uses six 64-bit Montgomery limbs for
 the base field, the quadratic/sextic/dodecic field tower, Jacobian point
 arithmetic, RFC 9380 SHA-256 XMD with simplified SWU and the G2 isogeny, and
-a two-pair optimal Ate Miller loop. For the final identity test it factors three times the hard exponent into five powers of the sparse BLS curve parameter and two Frobenius maps, then checks membership in the nonzero sextic subfield. Cubing preserves the identity decision in the prime-order target group. Execution time depends on public inputs. The package operates on public keys, messages and signatures.
+a two-pair optimal Ate Miller loop. The Miller loop multiplies by the three nonzero line coefficients. After the easy exponent places the product in the cyclotomic subgroup, the verifier uses Granger–Scott squaring and the factored hard exponent. Cubing preserves the identity decision in the prime-order target group. Execution time depends on public inputs. The package operates on public keys, messages and signatures.
 
 ## Reproduce
 
@@ -44,7 +45,10 @@ The conformance runner executes checked native Makoto and Rust `blst` 0.3.17,
 checks every vendored v0.1.2 single-signature and fast aggregate vector, and
 adds rejection cases for altered digests, repeated and cancelling keys, and
 invalid encodings. It also tests generated aggregates for every Iroha quorum
-from three through 21 signers, plus one and 31 signers. The separate arithmetic
+from three through 21 signers, plus one and 31 signers. Direct G2 point checks
+cover both signs of valid signatures, on-curve inputs outside the subgroup,
+pure cofactor torsion, infinity and invalid encodings. The Rust oracle also
+multiplies each decoded point by the prime group order. The separate arithmetic
 check derives the exponent and Frobenius constants from the BLS curve parameter. Full pairings exceed the bootstrap interpreter step budget.
 
 ## Attribution and assurance

@@ -1,0 +1,99 @@
+// Read one pre-authenticated roster, then serve batches with that roster resident.
+fn fill(out: &mut [u8]) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < out.len()
+        decreases out.len() - i
+    {
+        out[i] = match read_byte() {
+            Some(value) => value,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let seats = match read_byte() {
+        Some(value) => value as usize,
+        None => {
+            return 1;
+        }
+    };
+    if seats == 0 || seats > 31 {
+        return 1;
+    }
+    let mut roster = bls_min_pk::empty_roster();
+    let mut i: usize = 0;
+    while i < seats
+        decreases seats - i
+    {
+        let mut key = [0u8; 48];
+        let read = fill(&mut key);
+        if !read {
+            return 1;
+        }
+        let added = bls_min_pk::push_key(&mut roster, &key);
+        if !added {
+            return 1;
+        }
+        i += 1;
+    }
+    let mut bitmap = [0u8; 4];
+    let mut digest = [0u8; 32];
+    let mut altered = [0u8; 32];
+    let mut signature = [0u8; 96];
+    let read_bitmap = fill(&mut bitmap);
+    let read_digest = fill(&mut digest);
+    let read_altered = fill(&mut altered);
+    let read_signature = fill(&mut signature);
+    if !read_bitmap || !read_digest || !read_altered || !read_signature {
+        return 1;
+    }
+    let width = (seats + 7) / 8;
+    if !bls_min_pk::verify_selected(&roster, &bitmap, width, &digest, &signature) {
+        return 2;
+    }
+    if bls_min_pk::verify_selected(&roster, &bitmap, width, &altered, &signature) {
+        return 2;
+    }
+    print_str("ready");
+    println();
+    let mut batch: usize = 0;
+    while batch < 255
+        decreases 255 - batch
+    {
+        let count = match read_byte() {
+            Some(value) => value as usize,
+            None => {
+                return 0;
+            }
+        };
+        let mut accepted: u64 = 0;
+        let mut j: usize = 0;
+        while j < count
+            decreases count - j
+        {
+            let msg = match read_byte() {
+                Some(selector) => if selector == 0 { digest } else { altered },
+                None => {
+                    return 1;
+                }
+            };
+            if bls_min_pk::verify_selected(&roster, &bitmap, width, &msg, &signature) {
+                accepted += 1;
+            }
+            j += 1;
+        }
+        print_uint(accepted);
+        println();
+        batch += 1;
+    }
+    0
+}
