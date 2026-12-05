@@ -735,6 +735,76 @@ fn inverse_sqrt_power(x: Fp) -> Fp {
     }
     fp_sq(power)
 }
+
+#[derive(Copy)]
+struct FpPair {
+    first: Fp,
+    second: Fp,
+}
+
+fn odd_power(digit: u8, x: Fp, x3: Fp, x5: Fp, x7: Fp, x9: Fp, x11: Fp, x13: Fp, x15: Fp) -> Fp {
+    if digit == 0 {
+        x
+    } else if digit == 1 {
+        x3
+    } else if digit == 2 {
+        x5
+    } else if digit == 3 {
+        x7
+    } else if digit == 4 {
+        x9
+    } else if digit == 5 {
+        x11
+    } else if digit == 6 {
+        x13
+    } else {
+        x15
+    }
+}
+
+// inverse_sqrt_power of two independent public inputs in lockstep. Each
+// Montgomery product depends on the previous one of its own chain only, so
+// the processor overlaps the two dependent chains.
+fn inverse_sqrt_power_pair(x: Fp, y: Fp) -> FpPair {
+    let x2 = fp_sq(x);
+    let y2 = fp_sq(y);
+    let x3 = mul(x, x2);
+    let y3 = mul(y, y2);
+    let x5 = mul(x3, x2);
+    let y5 = mul(y3, y2);
+    let x7 = mul(x5, x2);
+    let y7 = mul(y5, y2);
+    let x9 = mul(x7, x2);
+    let y9 = mul(y7, y2);
+    let x11 = mul(x9, x2);
+    let y11 = mul(y9, y2);
+    let x13 = mul(x11, x2);
+    let y13 = mul(y11, y2);
+    let x15 = mul(x13, x2);
+    let y15 = mul(y13, y2);
+    let mut p = x13;
+    let mut q = y13;
+    let windows = ROOT_WINDOWS;
+    let mut i: usize = 0;
+    while i < windows.len()
+        decreases windows.len() - i
+    {
+        let window = windows[i];
+        let mut count = window >> 3;
+        while count > 0
+            decreases count
+        {
+            p = fp_sq(p);
+            q = fp_sq(q);
+            count -= 1;
+        }
+        let digit = window & 7;
+        p = mul(p, odd_power(digit, x, x3, x5, x7, x9, x11, x13, x15));
+        q = mul(q, odd_power(digit, y, y3, y5, y7, y9, y11, y13, y15));
+        i += 1;
+    }
+    FpPair { first: fp_sq(p), second: fp_sq(q) }
+}
 // For public nonzero x, maintain u*R² = a*x and v*R² = b*x modulo p.
 // Dividing a residue by two adds p when the representative is odd.
 fn half_words(x: Fp) -> Fp {
@@ -908,16 +978,23 @@ fn f2_sqrt(a: Fp2) -> Option<Fp2> {
     f2_root_with_norm(a, norm)
 }
 
-fn f2_root_with_norm(a: Fp2, norm: Fp) -> Option<Fp2> {
-    // t is nonzero since b is nonzero. Euler's criterion gives
-    // t*u² = +1 or -1. The second case gives the imaginary coordinate
-    // first. The sign on the other coordinate ensures 2*x*y = b.
-    let t = mul(plus(a.a, norm), HALF);
-    let u = inverse_sqrt_power(t);
+fn root_half(a: Fp2, norm: Fp) -> Fp {
+    mul(plus(a.a, norm), HALF)
+}
+
+// t = (a + norm)/2 and u = t^((p-3)/4). t is nonzero since b is nonzero.
+// Euler's criterion gives t*u² = +1 or -1. The second case gives the
+// imaginary coordinate first. The sign on the other coordinate ensures 2*x*y = b.
+fn finish_root(a: Fp2, t: Fp, u: Fp) -> Option<Fp2> {
     let r = mul(t, u);
     let other = mul(mul(a.b, HALF), u);
     let root = if fp_sq(r) == t { Fp2 { a: r, b: other } } else { Fp2 { a: neg(other), b: r } };
     if f2_sq(root) == a { Some(root) } else { None }
+}
+
+fn f2_root_with_norm(a: Fp2, norm: Fp) -> Option<Fp2> {
+    let t = root_half(a, norm);
+    finish_root(a, t, inverse_sqrt_power(t))
 }
 
 fn f2_sign(a: Fp2) -> bool {
@@ -1288,48 +1365,105 @@ fn polynomial3(x: Fp2, a0: Fp2, a1: Fp2, a2: Fp2, a3: Fp2) -> Fp2 {
     f2_add(f2_mul(f2_sum_unreduced(f2_mul(f2_sum_unreduced(f2_mul(a3, x), a2), x), a1), x), a0)
 }
 
-// RFC 9380 sections 6.6.2, 8.8.2 and Appendix E.3. A zero denominator in
-// the isogeny maps to the identity. Its Jacobian representation has Z zero.
-fn map_g2(u: Fp2) -> Option<G2> {
-    let a = sswu_ellp_a0();
-    let b = sswu_ellp_b0();
-    let z = sswu_xi0();
-    let zu2 = f2_mul(z, f2_sq(u));
-    let t = f2_add(f2_sq(zu2), zu2);
-    let den = if t == f2_zero() { f2_mul(a, z) } else { f2_neg(f2_mul(a, t)) };
-    let mut x = f2_mul(f2_mul(b, f2_sum_unreduced(t, f2_one())), f2_inv(den));
-    let gx = f2_add(f2_mul(f2_sum_unreduced(f2_sq(x), a), x), b);
-    // In Fp, p = 3 mod 4. n^((p+1)/4) squares to n or -n. In the
-    // second case g(x2) = g(x1) * (Z*u²)^3. Norm(Z)=5, hence multiplying
-    // the first candidate by sqrt(-125)*Norm(u)^3 gives sqrt(Norm(g(x2))).
-    let norm = plus(fp_sq(gx.a), fp_sq(gx.b));
-    let candidate = mul(norm, inverse_sqrt_power(norm));
-    let mut rhs = gx;
-    let mut norm_root = candidate;
-    if fp_sq(candidate) != norm {
-        let norm_u = plus(fp_sq(u.a), fp_sq(u.b));
-        let norm_u3 = mul(fp_sq(norm_u), norm_u);
-        norm_root = mul(mul(candidate, SQRT_MINUS_125), norm_u3);
-        x = f2_mul(x, zu2);
-        rhs = f2_mul(gx, f2_mul(zu2, f2_sq(zu2)));
+#[derive(Copy)]
+struct SswuCandidate {
+    x: Fp2,
+    rhs: Fp2,
+    norm_root: Fp,
+}
+
+// RFC 9380 section 6.6.2 after the norm exponentiation. In Fp, p = 3 mod 4,
+// so n^((p+1)/4) squares to n or -n. In the second case g(x2) = g(x1) * (Z*u²)^3.
+// Norm(Z)=5, hence multiplying the first candidate by sqrt(-125)*Norm(u)^3 gives
+// sqrt(Norm(g(x2))).
+fn sswu_select(u: Fp2, zu2: Fp2, x: Fp2, gx: Fp2, norm: Fp, candidate: Fp) -> SswuCandidate {
+    if fp_sq(candidate) == norm {
+        return SswuCandidate { x: x, rhs: gx, norm_root: candidate };
     }
-    let root = if rhs.b == ZERO { f2_sqrt(rhs) } else { f2_root_with_norm(rhs, norm_root) };
-    let mut y = match root {
-        Some(point) => point,
-        None => {
-            return None;
-        }
-    };
-    if f2_sign(y) != f2_sign(u) {
-        y = f2_neg(y);
+    let norm_u = plus(fp_sq(u.a), fp_sq(u.b));
+    let norm_u3 = mul(fp_sq(norm_u), norm_u);
+    SswuCandidate {
+        x: f2_mul(x, zu2),
+        rhs: f2_mul(gx, f2_mul(zu2, f2_sq(zu2))),
+        norm_root: mul(mul(candidate, SQRT_MINUS_125), norm_u3),
     }
+}
+
+fn sswu_root(c: SswuCandidate) -> Option<Fp2> {
+    if c.rhs.b == ZERO { f2_sqrt(c.rhs) } else { f2_root_with_norm(c.rhs, c.norm_root) }
+}
+
+// RFC 9380 sections 8.8.2 and Appendix E.3: sign of y, then the 3-isogeny. A zero
+// denominator in the isogeny maps to the identity, whose Jacobian Z is zero.
+fn iso_point(u: Fp2, x: Fp2, root: Fp2) -> G2 {
+    let y = if f2_sign(root) != f2_sign(u) { f2_neg(root) } else { root };
     let xn = polynomial3(x, iso3_xnum0(), iso3_xnum1(), iso3_xnum2(), iso3_xnum3());
     let xd = f2_add(f2_mul(f2_sum_unreduced(x, iso3_xden1()), x), iso3_xden0());
     let yn = f2_mul(y, polynomial3(x, iso3_ynum0(), iso3_ynum1(), iso3_ynum2(), iso3_ynum3()));
     let yd = polynomial3(x, iso3_yden0(), iso3_yden1(), iso3_yden2(), f2_one());
     let common = f2_mul(xd, yd);
     let z2 = f2_sq(common);
-    Some(G2 { x: f2_mul(f2_mul(xn, yd), common), y: f2_mul(f2_mul(yn, xd), z2), z: common })
+    G2 { x: f2_mul(f2_mul(xn, yd), common), y: f2_mul(f2_mul(yn, xd), z2), z: common }
+}
+
+// RFC 9380 map_to_curve for the two field elements of one hash, returning the
+// sum of both mapped points before cofactor clearing. Each coordinate equals the
+// separate map of its element: both SSWU denominators are nonzero (A and Z are
+// nonzero), so one inversion of their product serves both, and the square-root
+// exponentiations of the two elements run as independent pairs.
+fn map_pair(u: Fp2, v: Fp2) -> Option<G2> {
+    let a = sswu_ellp_a0();
+    let b = sswu_ellp_b0();
+    let z = sswu_xi0();
+    let zu2 = f2_mul(z, f2_sq(u));
+    let zv2 = f2_mul(z, f2_sq(v));
+    let tu = f2_add(f2_sq(zu2), zu2);
+    let tv = f2_add(f2_sq(zv2), zv2);
+    let du = if tu == f2_zero() { f2_mul(a, z) } else { f2_neg(f2_mul(a, tu)) };
+    let dv = if tv == f2_zero() { f2_mul(a, z) } else { f2_neg(f2_mul(a, tv)) };
+    let shared = f2_inv(f2_mul(du, dv));
+    let xu = f2_mul(f2_mul(b, f2_sum_unreduced(tu, f2_one())), f2_mul(shared, dv));
+    let xv = f2_mul(f2_mul(b, f2_sum_unreduced(tv, f2_one())), f2_mul(shared, du));
+    let gu = f2_add(f2_mul(f2_sum_unreduced(f2_sq(xu), a), xu), b);
+    let gv = f2_add(f2_mul(f2_sum_unreduced(f2_sq(xv), a), xv), b);
+    let nu = plus(fp_sq(gu.a), fp_sq(gu.b));
+    let nv = plus(fp_sq(gv.a), fp_sq(gv.b));
+    let powers = inverse_sqrt_power_pair(nu, nv);
+    let su = sswu_select(u, zu2, xu, gu, nu, mul(nu, powers.first));
+    let sv = sswu_select(v, zv2, xv, gv, nv, mul(nv, powers.second));
+    let mut ru = f2_zero();
+    let mut rv = f2_zero();
+    if su.rhs.b == ZERO || sv.rhs.b == ZERO {
+        ru = match sswu_root(su) {
+            Some(r) => r,
+            None => {
+                return None;
+            }
+        };
+        rv = match sswu_root(sv) {
+            Some(r) => r,
+            None => {
+                return None;
+            }
+        };
+    } else {
+        let hu = root_half(su.rhs, su.norm_root);
+        let hv = root_half(sv.rhs, sv.norm_root);
+        let halves = inverse_sqrt_power_pair(hu, hv);
+        ru = match finish_root(su.rhs, hu, halves.first) {
+            Some(r) => r,
+            None => {
+                return None;
+            }
+        };
+        rv = match finish_root(sv.rhs, hv, halves.second) {
+            Some(r) => r,
+            None => {
+                return None;
+            }
+        };
+    }
+    Some(g2_add(iso_point(u, su.x, ru), iso_point(v, sv.x, rv)))
 }
 
 fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> Option<G2> {
@@ -1345,21 +1479,13 @@ fn hash_point(message: &[u8], used: usize, dst: &[u8], augmentation: &[u8]) -> O
     };
     let u = Fp2 { a: field_from_wide(&uniform, 0), b: field_from_wide(&uniform, 64) };
     let v = Fp2 { a: field_from_wide(&uniform, 128), b: field_from_wide(&uniform, 192) };
-    let first_map = map_g2(u);
-    let second_map = map_g2(v);
-    let p = match first_map {
+    let sum = match map_pair(u, v) {
         Some(pt) => pt,
         None => {
             return None;
         }
     };
-    let q = match second_map {
-        Some(pt) => pt,
-        None => {
-            return None;
-        }
-    };
-    let h = clear_cofactor(g2_add(p, q));
+    let h = clear_cofactor(sum);
     if h.z == f2_zero() { None } else { Some(g2_affine(h)) }
 }
 
@@ -2898,25 +3024,33 @@ fn batch_product(batch: &CertificateBatch) -> bool {
         weights: [0u8; 2048],
     };
     let mut i: usize = 0;
-    while batch.count - i >= 2
+    // Adjacent preparations run as a pair of checked parallel calls. Below eight
+    // members the second worker cost more processor time than it saved in
+    // elapsed time on the measured host, so small batches prepare in order.
+    if batch.count >= 8 {
+        while batch.count - i >= 2
+            decreases batch.count - i
+        {
+            let next = i + 1;
+            let left = prepare_member(&batch, i);
+            let right = prepare_member(&batch, next);
+            let a = store_member(&batch, &mut table, i, left);
+            let b = store_member(&batch, &mut table, next, right);
+            if !a || !b {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    while i < batch.count
         decreases batch.count - i
     {
-        let next = i + 1;
-        let left = prepare_member(&batch, i);
-        let right = prepare_member(&batch, next);
-        let a = store_member(&batch, &mut table, i, left);
-        let b = store_member(&batch, &mut table, next, right);
-        if !a || !b {
-            return false;
-        }
-        i += 2;
-    }
-    if i < batch.count {
-        let last = prepare_member(&batch, i);
-        let ok = store_member(&batch, &mut table, i, last);
+        let member = prepare_member(&batch, i);
+        let ok = store_member(&batch, &mut table, i, member);
         if !ok {
             return false;
         }
+        i += 1;
     }
     let weighted_sig = batch_signature_sum(&table, batch.count);
     let mut n = batch.terms;
