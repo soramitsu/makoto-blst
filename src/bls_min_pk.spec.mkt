@@ -212,3 +212,29 @@ pub fn decide_votes(batch: &VoteBatch, from: usize) -> VoteDecisions;
 /// position is unused or was refused at admission, or the sum is the identity.
 /// The caller selects positions that decide_votes accepted.
 pub fn sum_votes(batch: &VoteBatch, chosen: u32) -> Option<[u8; 192]>;
+
+/// Verify `count` signatures by one admitted key over 32-byte digests. `digests` holds the
+/// digests in order; `signatures[start + 96 * i ..]` holds the compressed signature of
+/// digest i. The decision is that of verifying every row on its own: each signature must
+/// be a canonical, nonidentity point of the prime-order subgroup and satisfy
+/// e(key, H(digest)) = e(g1, signature) under the POP suite. Two or more rows are first
+/// checked with one pairing product, e(key, sum r_i H(m_i)) = e(g1, sum r_i s_i). The
+/// weight r_i is the first 128 bits of SHA-256("iroha/bls/same-key-weight/v1" || root ||
+/// be32(i)), where root = SHA-256("iroha/bls/same-key-batch/v1" || be32(count) || key ||
+/// m_0 || s_0 || ... ), so no weight is known before every digest and signature is fixed
+/// and the same input gives the same decision everywhere. Writing d_i = s_i - [sk]H(m_i),
+/// a subgroup element, the product holds exactly when sum r_i d_i = 0; if some d_j is not
+/// zero, one value of r_j at most satisfies it, so in the random-oracle model a batch with
+/// an invalid row is accepted with probability at most 2^-128 per transcript the adversary
+/// evaluates. Signatures that cancel in a plain sum (s_1 + d, s_2 - d) are therefore
+/// rejected. A product that does not hold, a zero weight or a single row falls back to the
+/// separate verification of every row, so a rejection never depends on the weights.
+/// The sum over H(m_i) is formed before the cofactor is cleared, which is an endomorphism
+/// of the twist; signatures are subgroup-checked one by one.
+pub fn verify_same_key(
+    key: &[u8; 48],
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool;

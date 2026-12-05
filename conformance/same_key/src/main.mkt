@@ -1,0 +1,107 @@
+fn fill(out: &mut [u8], used: usize) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[i] = match read_byte() {
+            Some(b) => b,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+// Read the cases of reference.rs --emit and print, for each, the decision of the batch
+// entry point followed by the decision of verifying every row with verify_aggregate.
+fn main() -> u8
+    uses io
+{
+    let mut digests = [0u8; 9600];
+    let mut signatures = [0u8; 28800];
+    let mut round: usize = 0;
+    while round < 65535
+        decreases 65535 - round
+    {
+        let mut head = [0u8; 2];
+        let started = fill(&mut head, 2);
+        if !started {
+            return 1;
+        }
+        let count = (head[0] as usize) | ((head[1] as usize) << 8);
+        if count == 0 {
+            return 0;
+        }
+        if count > 300 {
+            return 2;
+        }
+        let mut expected = [0u8; 1];
+        let mut key = [0u8; 48];
+        let has_expected = fill(&mut expected, 1);
+        let has_key = fill(&mut key, 48);
+        if !has_expected || !has_key {
+            return 1;
+        }
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            let mut row = [0u8; 128];
+            let read = fill(&mut row, 128);
+            if !read {
+                return 1;
+            }
+            let mut j: usize = 0;
+            while j < 32
+                decreases 32 - j
+            {
+                digests[32 * i + j] = row[j];
+                j += 1;
+            }
+            j = 0;
+            while j < 96
+                decreases 96 - j
+            {
+                signatures[96 * i + j] = row[32 + j];
+                j += 1;
+            }
+            i += 1;
+        }
+        let batched = bls_min_pk::verify_same_key(&key, &digests, &signatures, 0, count);
+        let mut separate = true;
+        i = 0;
+        while i < count
+            decreases count - i
+        {
+            let mut digest = [0u8; 32];
+            let mut signature = [0u8; 96];
+            let mut j: usize = 0;
+            while j < 32
+                decreases 32 - j
+            {
+                digest[j] = digests[32 * i + j];
+                j += 1;
+            }
+            j = 0;
+            while j < 96
+                decreases 96 - j
+            {
+                signature[j] = signatures[96 * i + j];
+                j += 1;
+            }
+            if !bls_min_pk::verify_aggregate(&key, 48, &digest, &signature) {
+                separate = false;
+            }
+            i += 1;
+        }
+        print_uint(if batched { 1 } else { 0 });
+        print_uint(if separate { 1 } else { 0 });
+        println();
+        round += 1;
+    }
+    0
+}

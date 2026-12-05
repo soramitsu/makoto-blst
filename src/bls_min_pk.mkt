@@ -3726,3 +3726,1197 @@ fn refused_votes_take_positions_and_are_never_counted() {
     let refused = sum_votes(&batch, 1);
     assert nothing == None && refused == None;
 }
+
+// One key, several digests. For signatures s_i by one key over digests m_i the relation
+// e(key, sum r_i H(m_i)) = e(g1, sum r_i s_i) is checked with 128-bit weights r_i drawn
+// from a transcript of the key and every digest and signature.
+
+// RFC 9380 hash_to_curve for a 32-byte digest up to, but without, the cofactor clearing:
+// the sum of the two mapped points (map_pair, as hash_point uses it). It lies on the
+// twist, in general outside the prime-order subgroup. The clearing is an endomorphism,
+// so it commutes with sums.
+fn mapped_sum(digest: &[u8; 32]) -> Option<G2> {
+    let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let empty = b"";
+    let uniform = expand(&digest, 32, &dst, &empty);
+    let u = Fp2 { a: field_from_wide(&uniform, 0), b: field_from_wide(&uniform, 64) };
+    let v = Fp2 { a: field_from_wide(&uniform, 128), b: field_from_wide(&uniform, 192) };
+    map_pair(u, v)
+}
+
+fn digest_at(digests: &[u8], index: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = digests[32 * index + i];
+        i += 1;
+    }
+    out
+}
+
+fn signature_at(signatures: &[u8], at: usize) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = signatures[at + i];
+        i += 1;
+    }
+    out
+}
+
+fn big_endian_32(value: usize) -> [u8; 4] {
+    [
+        ((value >> 24) & 255) as u8,
+        ((value >> 16) & 255) as u8,
+        ((value >> 8) & 255) as u8,
+        (value & 255) as u8,
+    ]
+}
+
+// The transcript names the count, the key and every digest and signature in order, so a
+// weight cannot be known before the whole batch is fixed.
+fn same_key_root(
+    key: &[u8; 48],
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> [u8; 32] {
+    let tag = b"iroha/bls/same-key-batch/v1";
+    let size = big_endian_32(count);
+    let mut state = sha2::new();
+    sha2::update(&mut state, &tag);
+    sha2::update(&mut state, &size);
+    sha2::update(&mut state, &key);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let digest = digest_at(&digests, i);
+        let signature = signature_at(&signatures, start + 96 * i);
+        sha2::update(&mut state, &digest);
+        sha2::update(&mut state, &signature);
+        i += 1;
+    }
+    sha2::finalize(&state)
+}
+
+fn same_key_weight(root: &[u8; 32], index: usize) -> [u8; 16] {
+    let tag = b"iroha/bls/same-key-weight/v1";
+    let position = big_endian_32(index);
+    let mut hash = sha2::new();
+    sha2::update(&mut hash, &tag);
+    sha2::update(&mut hash, &root);
+    sha2::update(&mut hash, &position);
+    let words = sha2::finalize(&hash);
+    let mut scalar = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        scalar[i] = words[i];
+        i += 1;
+    }
+    scalar
+}
+
+// Sum of r_i P_i for at most sixteen Jacobian points of the twist and big-endian 128-bit
+// public weights below 2^bits. Points are taken four at a time: the sixteen subset sums of
+// a group cost eleven additions, after which one addition per bit serves four weights. The
+// formulas are those of the curve, so the points need not lie in the prime-order subgroup.
+fn weighted_sum(points: &[u64], weights: &[u8], count: usize, bits: usize) -> G2 {
+    let mut sums = [0u64; 2304];
+    let groups = (count + 3) / 4;
+    let mut group: usize = 0;
+    while group < groups
+        decreases groups - group
+    {
+        let base = 16 * group;
+        store_g2(&mut sums, base, g2_infinity());
+        let mut width: usize = 1;
+        let mut member = 4 * group;
+        while width < 16
+            decreases 16 - width
+        {
+            let p = if member < count { load_g2(&points, member) } else { g2_infinity() };
+            store_g2(&mut sums, base + width, p);
+            let mut i: usize = 1;
+            while i < width
+                decreases width - i
+            {
+                let pair = g2_add(load_g2(&sums, base + i), p);
+                store_g2(&mut sums, base + width + i, pair);
+                i += 1;
+            }
+            width *= 2;
+            member += 1;
+        }
+        group += 1;
+    }
+    let mut total = g2_infinity();
+    let mut bit: usize = if bits < 128 { 128 - bits } else { 0 };
+    while bit < 128
+        decreases 128 - bit
+    {
+        total = g2_double(total);
+        group = 0;
+        while group < groups
+            decreases groups - group
+        {
+            let mut digit: usize = 0;
+            let mut k: usize = 0;
+            while k < 4
+                decreases 4 - k
+            {
+                let member = 4 * group + k;
+                if member < count && exp_bit(&weights, 128 * member + bit) {
+                    digit |= 1usize << (k as u32);
+                }
+                k += 1;
+            }
+            if digit != 0 {
+                total = g2_add(total, load_g2(&sums, 16 * group + digit));
+            }
+            group += 1;
+        }
+        bit += 1;
+    }
+    total
+}
+
+#[derive(Copy)]
+struct SameKeySums {
+    hashes: G2,
+    signatures: G2,
+}
+
+// Both weighted sums, sixteen rows at a time. None when a signature is not an admissible
+// point, a digest does not map to the curve or a weight is zero: the caller then decides
+// every row on its own.
+fn same_key_sums(
+    root: &[u8; 32],
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> Option<SameKeySums> {
+    let mut hashes = g2_infinity();
+    let mut signed = g2_infinity();
+    let mut done: usize = 0;
+    while done < count
+        decreases count - done
+    {
+        let mut n = count - done;
+        if n > 16 {
+            n = 16;
+        }
+        let mut mapped = [0u64; 576];
+        let mut points = [0u64; 576];
+        let mut weights = [0u8; 256];
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let row = done + i;
+            let bytes = signature_at(&signatures, start + 96 * row);
+            let digest = digest_at(&digests, row);
+            let admitted = decompress_signature(&bytes);
+            let image = mapped_sum(&digest);
+            let sig = match admitted {
+                Some(p) => p,
+                None => {
+                    return None;
+                }
+            };
+            let h = match image {
+                Some(p) => p,
+                None => {
+                    return None;
+                }
+            };
+            let r = same_key_weight(&root, row);
+            if r == [0u8; 16] {
+                return None;
+            }
+            store_g2(&mut points, i, sig);
+            store_g2(&mut mapped, i, h);
+            let mut j: usize = 0;
+            while j < 16
+                decreases 16 - j
+            {
+                weights[16 * i + j] = r[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        let hash_part = weighted_sum(&mapped, &weights, n, 128);
+        let signature_part = weighted_sum(&points, &weights, n, 128);
+        hashes = g2_add(hashes, hash_part);
+        signed = g2_add(signed, signature_part);
+        done += n;
+    }
+    Some(SameKeySums { hashes: hashes, signatures: signed })
+}
+
+// True only when the weighted relation holds for the whole batch.
+fn same_key_product(
+    point: G1,
+    key: &[u8; 48],
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    let root = same_key_root(&key, &digests, &signatures, start, count);
+    let sums = match same_key_sums(&root, &digests, &signatures, start, count) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let message = clear_cofactor(sums.hashes);
+    if message.z == f2_zero() || sums.signatures.z == f2_zero() {
+        return false;
+    }
+    pairing_matches(point, g2_affine(message), g2_affine(sums.signatures))
+}
+
+pub fn verify_same_key(
+    key: &[u8; 48],
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    if count == 0
+        || count > digests.len() / 32
+        || start > signatures.len()
+        || count > (signatures.len() - start) / 96 {
+        return false;
+    }
+    let point = match decompress_key(&key, 0) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if count >= 2 && same_key_product(point, &key, &digests, &signatures, start, count) {
+        return true;
+    }
+    // A single row, or a batch whose product did not hold: decide every row on its own, so
+    // a rejection never rests on the weights.
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let digest = digest_at(&digests, i);
+        let signature = signature_at(&signatures, start + 96 * i);
+        if !verify_common_key(point, &digest, &signature) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Rust blst 0.3.17 signatures by one key over three digests (conformance/same_key/reference.rs
+// --vector). `forged` moves the first signature by +d and the third by -d, where d is another
+// key's signature: both rows are then wrong while the plain sum of the signatures, and with it
+// the unweighted aggregate relation, is unchanged. The pairing decisions for these inputs are
+// compared with Rust blst by conformance/same_key (they exceed the interpreter's step limit);
+// this test pins the transcript and the weights to independent SHA-256 values (Python hashlib).
+#[test]
+fn same_key_weights_commit_to_the_count_key_digests_and_signatures() {
+    let key: [u8; 48] = [
+        163,
+        155,
+        59,
+        99,
+        199,
+        34,
+        27,
+        131,
+        119,
+        218,
+        90,
+        207,
+        191,
+        194,
+        211,
+        254,
+        83,
+        166,
+        175,
+        32,
+        199,
+        70,
+        18,
+        203,
+        33,
+        216,
+        107,
+        217,
+        168,
+        195,
+        146,
+        186,
+        76,
+        3,
+        5,
+        235,
+        9,
+        74,
+        124,
+        72,
+        205,
+        95,
+        44,
+        87,
+        249,
+        59,
+        164,
+        129,
+    ];
+    let digests: [u8; 96] = [
+        1,
+        30,
+        59,
+        88,
+        117,
+        146,
+        175,
+        204,
+        233,
+        6,
+        35,
+        64,
+        93,
+        122,
+        151,
+        180,
+        209,
+        238,
+        11,
+        40,
+        69,
+        98,
+        127,
+        156,
+        185,
+        214,
+        243,
+        16,
+        45,
+        74,
+        103,
+        132,
+        132,
+        161,
+        190,
+        219,
+        248,
+        21,
+        50,
+        79,
+        108,
+        137,
+        166,
+        195,
+        224,
+        253,
+        26,
+        55,
+        84,
+        113,
+        142,
+        171,
+        200,
+        229,
+        2,
+        31,
+        60,
+        89,
+        118,
+        147,
+        176,
+        205,
+        234,
+        7,
+        7,
+        36,
+        65,
+        94,
+        123,
+        152,
+        181,
+        210,
+        239,
+        12,
+        41,
+        70,
+        99,
+        128,
+        157,
+        186,
+        215,
+        244,
+        17,
+        46,
+        75,
+        104,
+        133,
+        162,
+        191,
+        220,
+        249,
+        22,
+        51,
+        80,
+        109,
+        138,
+    ];
+    let signatures: [u8; 288] = [
+        164,
+        5,
+        19,
+        54,
+        42,
+        59,
+        95,
+        10,
+        137,
+        80,
+        154,
+        204,
+        55,
+        91,
+        193,
+        145,
+        109,
+        222,
+        94,
+        116,
+        141,
+        24,
+        155,
+        247,
+        252,
+        152,
+        174,
+        151,
+        4,
+        55,
+        57,
+        57,
+        252,
+        164,
+        121,
+        253,
+        126,
+        60,
+        228,
+        229,
+        130,
+        80,
+        143,
+        109,
+        6,
+        126,
+        63,
+        164,
+        17,
+        168,
+        76,
+        153,
+        222,
+        40,
+        116,
+        45,
+        158,
+        189,
+        231,
+        211,
+        35,
+        72,
+        66,
+        99,
+        22,
+        187,
+        218,
+        196,
+        196,
+        34,
+        222,
+        27,
+        51,
+        34,
+        18,
+        185,
+        125,
+        191,
+        50,
+        29,
+        95,
+        114,
+        154,
+        179,
+        180,
+        158,
+        205,
+        202,
+        181,
+        159,
+        21,
+        141,
+        185,
+        136,
+        101,
+        127,
+        161,
+        252,
+        28,
+        34,
+        121,
+        61,
+        145,
+        144,
+        174,
+        189,
+        215,
+        159,
+        215,
+        239,
+        221,
+        60,
+        135,
+        126,
+        30,
+        241,
+        255,
+        13,
+        100,
+        94,
+        111,
+        125,
+        49,
+        248,
+        206,
+        246,
+        108,
+        130,
+        79,
+        16,
+        253,
+        190,
+        180,
+        142,
+        118,
+        98,
+        107,
+        88,
+        102,
+        15,
+        197,
+        82,
+        74,
+        95,
+        21,
+        21,
+        175,
+        38,
+        82,
+        163,
+        54,
+        170,
+        21,
+        180,
+        84,
+        2,
+        145,
+        16,
+        57,
+        253,
+        10,
+        191,
+        119,
+        182,
+        52,
+        244,
+        128,
+        152,
+        191,
+        116,
+        102,
+        137,
+        8,
+        1,
+        1,
+        132,
+        218,
+        57,
+        146,
+        29,
+        167,
+        100,
+        69,
+        255,
+        171,
+        54,
+        143,
+        28,
+        215,
+        98,
+        117,
+        244,
+        132,
+        88,
+        27,
+        215,
+        99,
+        79,
+        235,
+        195,
+        163,
+        221,
+        26,
+        72,
+        205,
+        21,
+        126,
+        36,
+        113,
+        73,
+        24,
+        206,
+        248,
+        95,
+        14,
+        22,
+        77,
+        55,
+        226,
+        164,
+        164,
+        160,
+        219,
+        10,
+        80,
+        139,
+        160,
+        173,
+        185,
+        6,
+        168,
+        7,
+        173,
+        132,
+        234,
+        198,
+        161,
+        137,
+        168,
+        151,
+        1,
+        58,
+        139,
+        46,
+        49,
+        247,
+        132,
+        198,
+        91,
+        129,
+        55,
+        104,
+        10,
+        94,
+        140,
+        62,
+        176,
+        15,
+        247,
+        71,
+        222,
+        215,
+        23,
+        11,
+        31,
+        26,
+        0,
+        246,
+        214,
+        117,
+        239,
+        121,
+        195,
+        22,
+        72,
+        183,
+        155,
+        189,
+        245,
+        92,
+        42,
+        64,
+        86,
+        191,
+        197,
+        17,
+        103,
+        222,
+    ];
+    let forged: [u8; 288] = [
+        146,
+        195,
+        197,
+        242,
+        75,
+        13,
+        107,
+        114,
+        43,
+        199,
+        225,
+        185,
+        229,
+        125,
+        20,
+        5,
+        136,
+        23,
+        84,
+        96,
+        141,
+        57,
+        97,
+        72,
+        179,
+        77,
+        44,
+        242,
+        236,
+        8,
+        96,
+        168,
+        240,
+        191,
+        252,
+        151,
+        123,
+        19,
+        224,
+        66,
+        40,
+        87,
+        195,
+        44,
+        181,
+        36,
+        144,
+        244,
+        19,
+        164,
+        124,
+        254,
+        2,
+        188,
+        237,
+        29,
+        101,
+        51,
+        7,
+        199,
+        26,
+        122,
+        103,
+        201,
+        236,
+        216,
+        207,
+        31,
+        218,
+        141,
+        42,
+        146,
+        200,
+        8,
+        248,
+        22,
+        124,
+        75,
+        85,
+        72,
+        247,
+        182,
+        169,
+        2,
+        137,
+        239,
+        248,
+        87,
+        0,
+        193,
+        56,
+        8,
+        233,
+        157,
+        142,
+        145,
+        161,
+        252,
+        28,
+        34,
+        121,
+        61,
+        145,
+        144,
+        174,
+        189,
+        215,
+        159,
+        215,
+        239,
+        221,
+        60,
+        135,
+        126,
+        30,
+        241,
+        255,
+        13,
+        100,
+        94,
+        111,
+        125,
+        49,
+        248,
+        206,
+        246,
+        108,
+        130,
+        79,
+        16,
+        253,
+        190,
+        180,
+        142,
+        118,
+        98,
+        107,
+        88,
+        102,
+        15,
+        197,
+        82,
+        74,
+        95,
+        21,
+        21,
+        175,
+        38,
+        82,
+        163,
+        54,
+        170,
+        21,
+        180,
+        84,
+        2,
+        145,
+        16,
+        57,
+        253,
+        10,
+        191,
+        119,
+        182,
+        52,
+        244,
+        128,
+        152,
+        191,
+        116,
+        102,
+        137,
+        8,
+        1,
+        1,
+        132,
+        218,
+        57,
+        146,
+        29,
+        167,
+        100,
+        69,
+        255,
+        171,
+        54,
+        143,
+        28,
+        215,
+        98,
+        117,
+        244,
+        164,
+        186,
+        114,
+        238,
+        88,
+        136,
+        240,
+        134,
+        18,
+        90,
+        66,
+        214,
+        164,
+        29,
+        177,
+        56,
+        239,
+        127,
+        172,
+        7,
+        26,
+        203,
+        211,
+        251,
+        102,
+        206,
+        13,
+        162,
+        41,
+        191,
+        232,
+        192,
+        219,
+        132,
+        138,
+        221,
+        230,
+        9,
+        160,
+        67,
+        111,
+        14,
+        63,
+        219,
+        204,
+        129,
+        27,
+        73,
+        21,
+        116,
+        95,
+        58,
+        81,
+        89,
+        207,
+        175,
+        55,
+        52,
+        9,
+        244,
+        56,
+        64,
+        221,
+        130,
+        105,
+        88,
+        174,
+        38,
+        240,
+        42,
+        143,
+        105,
+        232,
+        10,
+        19,
+        78,
+        167,
+        137,
+        47,
+        243,
+        49,
+        93,
+        95,
+        189,
+        122,
+        135,
+        6,
+        198,
+        36,
+        71,
+        93,
+        138,
+        114,
+        169,
+        200,
+        114,
+    ];
+    let root = same_key_root(&key, &digests, &signatures, 0, 3);
+    let expected_root: [u8; 32] = [
+        120,
+        7,
+        188,
+        85,
+        226,
+        196,
+        219,
+        16,
+        62,
+        221,
+        205,
+        92,
+        193,
+        28,
+        159,
+        14,
+        147,
+        236,
+        59,
+        131,
+        214,
+        200,
+        47,
+        46,
+        156,
+        112,
+        176,
+        13,
+        134,
+        139,
+        151,
+        172,
+    ];
+    let first_weight: [u8; 16] = [
+        3,
+        189,
+        233,
+        27,
+        242,
+        135,
+        134,
+        218,
+        33,
+        69,
+        171,
+        82,
+        213,
+        206,
+        72,
+        62,
+    ];
+    let third_weight: [u8; 16] = [
+        27,
+        154,
+        65,
+        95,
+        210,
+        198,
+        75,
+        13,
+        29,
+        0,
+        239,
+        40,
+        190,
+        96,
+        214,
+        177,
+    ];
+    let first = same_key_weight(&root, 0);
+    let third = same_key_weight(&root, 2);
+    assert root == expected_root && first == first_weight && third == third_weight;
+    // The forged rows draw other weights than the rows they were made from.
+    let forged_root = same_key_root(&key, &digests, &forged, 0, 3);
+    let expected_forged_root: [u8; 32] = [
+        22,
+        235,
+        166,
+        144,
+        52,
+        222,
+        81,
+        51,
+        106,
+        212,
+        126,
+        189,
+        199,
+        140,
+        81,
+        220,
+        7,
+        210,
+        233,
+        166,
+        227,
+        81,
+        248,
+        71,
+        199,
+        146,
+        22,
+        26,
+        184,
+        136,
+        171,
+        17,
+    ];
+    assert forged_root == expected_forged_root && forged_root != root;
+    let mut other_key = key;
+    other_key[47] ^= 1;
+    let mut other_digests = digests;
+    other_digests[95] ^= 1;
+    let fewer = same_key_root(&key, &digests, &signatures, 0, 2);
+    let rekeyed = same_key_root(&other_key, &digests, &signatures, 0, 3);
+    let redigested = same_key_root(&key, &other_digests, &signatures, 0, 3);
+    let shifted = same_key_root(&key, &digests, &signatures, 96, 2);
+    assert fewer != root && rekeyed != root && redigested != root && shifted != fewer;
+}
+
+#[test]
+fn same_key_batch_refuses_inconsistent_extents_and_keys() {
+    let key = [0u8; 48];
+    let digests = [7u8; 64];
+    let signatures = [0u8; 192];
+    let empty = verify_same_key(&key, &digests, &signatures, 0, 0);
+    let digests_short = verify_same_key(&key, &digests, &signatures, 0, 3);
+    let signatures_short = verify_same_key(&key, &digests, &signatures, 1, 2);
+    let past = verify_same_key(&key, &digests, &signatures, 193, 1);
+    let malformed = verify_same_key(&key, &digests, &signatures, 0, 2);
+    assert !empty && !digests_short && !signatures_short && !past && !malformed;
+}
+
+// Weights 2 and 3 on two points: the table index and the bit order of the weights. (1, 2)
+// is a point of y^2 = x^3 + 3 over the same field; the formulas do not use the constant.
+// Two weight bits keep the test within the interpreter's step limit; conformance/same_key
+// covers full weights, several groups and several chunks against Rust blst.
+#[test]
+fn weighted_sum_applies_each_weight_to_its_point() {
+    let one = f2_one();
+    let p = G2 { x: one, y: f2_add(one, one), z: one };
+    let q = g2_double(p);
+    let mut points = [0u64; 576];
+    let mut weights = [0u8; 256];
+    store_g2(&mut points, 0, p);
+    store_g2(&mut points, 1, q);
+    weights[15] = 2;
+    weights[31] = 3;
+    let sum = weighted_sum(&points, &weights, 2, 2);
+    // 2P + 3(2P) = 8P.
+    let expected = g2_double(g2_double(q));
+    let zero = f2_zero();
+    assert sum.z != zero && expected.z != zero;
+    let zs = f2_sq(sum.z);
+    let ze = f2_sq(expected.z);
+    let same_x = f2_mul(sum.x, ze) == f2_mul(expected.x, zs);
+    let same_y = f2_mul(sum.y, f2_mul(ze, expected.z)) == f2_mul(expected.y, f2_mul(zs, sum.z));
+    assert same_x && same_y;
+}
