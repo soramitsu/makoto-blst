@@ -12,6 +12,7 @@ only runtime library dependency is the Makoto SHA-256 implementation.
   compressed G1 encodings. The verifier checks the used prefix for distinct
   keys, enforces canonical point and subgroup checks, rejects identity
   inputs and cancelling aggregates, and verifies the G2 signature.
+- `bls_min_pk::empty_roster()` and `push_key(&mut roster, key)` build a process-local roster of up to 31 distinct canonical G1 keys. `verify_selected(&roster, bitmap, used, digest, signature)` uses the decoded points to verify the chosen signers over a common message. It validates bitmap width, spare bits, the aggregate point and signature. The caller authenticates PoPs, committee identity and quorum.
 - `bls_min_pk::verify(key, message, signature, dst, augmentation)` verifies a
   single signature under the supplied hash-to-curve parameters. The RFC 9380
   message input is the augmentation followed by the message. Iroha's

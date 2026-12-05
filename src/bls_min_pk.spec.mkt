@@ -40,3 +40,21 @@ pub fn verify_groups(
 
 /// Validate a canonical, nonidentity compressed G1 public key and its prime-order subgroup.
 pub fn valid_key(key: &[u8; 48]) -> bool;
+
+/// Canonical, distinct, nonidentity, prime-subgroup G1 keys in insertion order.
+/// The caller separately authenticates PoPs and the roster's assignment.
+#[derive(Copy)]
+pub struct DecodedRoster {
+    x: [u64; 372],
+    y: [u64; 372],
+    count: usize,
+}
+
+pub fn empty_roster() -> DecodedRoster;
+/// Append one validated key, retaining the previous state on refusal.
+pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool;
+/// Verify an aggregate under exactly the selected previously decoded public keys.
+/// The bitmap is little-bit-order with exact width and zero spare bits; quorum
+/// and proof-of-possession admission are enforced by the consensus caller.
+pub fn verify_selected(roster: &DecodedRoster, bitmap: &[u8], used: usize,
+    digest: &[u8; 32], signature: &[u8; 96]) -> bool;

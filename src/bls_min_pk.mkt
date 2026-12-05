@@ -1620,6 +1620,66 @@ pub fn verify_aggregate(
     let key = match sum_keys(&keys, 0, key_bytes) {
         Some(point) => point, None => { return false; }
     };
+    verify_common_key(key, &digest, &signature)
+}
+
+pub fn empty_roster() -> DecodedRoster {
+    DecodedRoster { x: [0u64; 372], y: [0u64; 372], count: 0 }
+}
+
+fn decoded_point(roster: &DecodedRoster, seat: usize) -> G1 {
+    let mut x = ZERO;
+    let mut y = ZERO;
+    let mut i: usize = 0;
+    while i < 12 decreases 12 - i {
+        x[i] = roster.x[12 * seat + i];
+        y[i] = roster.y[12 * seat + i];
+        i += 1;
+    }
+    G1 { x: x, y: y, z: ONE }
+}
+
+pub fn push_key(roster: &mut DecodedRoster, key: &[u8; 48]) -> bool {
+    if roster.count >= 31 { return false; }
+    let point = match decompress_key(&key, 0) {
+        Some(v) => v, None => {return false;}
+    };
+    let mut i: usize = 0;
+    while i < roster.count decreases roster.count - i {
+        let previous = decoded_point(&roster, i);
+        if previous.x == point.x && previous.y == point.y { return false; }
+        i += 1;
+    }
+    i = 0;
+    while i < 12 decreases 12 - i {
+        roster.x[12 * roster.count + i] = point.x[i];
+        roster.y[12 * roster.count + i] = point.y[i];
+        i += 1;
+    }
+    roster.count += 1;
+    true
+}
+
+pub fn verify_selected(roster: &DecodedRoster, bitmap: &[u8], used: usize,
+    digest: &[u8; 32], signature: &[u8; 96]) -> bool {
+    let n = roster.count;
+    if n == 0 || n > 31 || used != (n + 7) / 8 || used > bitmap.len() {
+        return false;
+    }
+    if n % 8 != 0 && bitmap[used - 1] >> ((n % 8) as u32) != 0 { return false; }
+    let mut total = g1_infinity();
+    let mut i: usize = 0;
+    while i < n decreases n - i {
+        if (bitmap[i / 8] & (1u8 << ((i % 8) as u32))) != 0 {
+            total = g1_add(total, decoded_point(&roster, i));
+        }
+        i += 1;
+    }
+    if total.z == ZERO { return false; }
+    verify_common_key(g1_affine(total), &digest, &signature)
+}
+
+fn verify_common_key(key: G1, digest: &[u8; 32], signature: &[u8; 96]) -> bool {
     let sig = match decompress_signature(&signature) {
         Some(v) => v,
         None => {
@@ -1842,4 +1902,19 @@ fn public_key_admission_refuses_infinity_and_uncompressed_inputs() {
     let zero = [0u8; 48];
     let uncompressed = valid_key(&zero);
     assert !identity && !uncompressed;
+}
+
+#[test]
+fn empty_roster_and_malformed_keys_cannot_verify() {
+    let mut roster = empty_roster();
+    let zero = [0u8; 48];
+    let mut infinity = zero;
+    infinity[0] = 0xc0;
+    let zero_added = push_key(&mut roster, &zero);
+    let infinity_added = push_key(&mut roster, &infinity);
+    let digest = [0u8; 32];
+    let signature = [0u8; 96];
+    let bitmap = [1u8];
+    let verified = verify_selected(&roster, &bitmap, 1, &digest, &signature);
+    assert !zero_added && !infinity_added && !verified;
 }

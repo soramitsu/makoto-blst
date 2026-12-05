@@ -19,6 +19,24 @@ fn fill(out: &mut [u8], n: usize) -> bool
     }
     true
 }
+// Check the same actual roster through the decoded common-message API.
+fn cached_decision(keys: &[u8], n: usize, msg: &[u8; 32], sig: &[u8; 96]) -> bool {
+    let mut roster = bls_min_pk::empty_roster();
+    let mut bits = [0u8; 4];
+    let mut i: usize = 0;
+    while i < n decreases n - i {
+        let mut key = [0u8; 48];
+        let mut j: usize = 0;
+        while j < 48 decreases 48 - j { key[j] = keys[48 * i + j]; j += 1; }
+        let added = bls_min_pk::push_key(&mut roster, &key);
+        if !added { return false; }
+        bits[i / 8] |= 1u8 << ((i % 8) as u32);
+        i += 1;
+    }
+    let used = (n + 7) / 8;
+    bls_min_pk::verify_selected(&roster, &bits, used, &msg, &sig)
+}
+
 fn main() -> u8
     uses io
 {
@@ -53,6 +71,7 @@ fn main() -> u8
                 return 1;
             }
             let ok = bls_min_pk::verify_aggregate(&keys, n, &msg, &sig);
+            if cached_decision(&keys, count as usize, &msg, &sig) != ok { return 2; }
             print_uint(if ok { 1 } else { 0 });
             println();
         }
