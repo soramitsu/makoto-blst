@@ -530,16 +530,36 @@ fn reduce_once(a: Fp) -> Fp {
     if reduced[5] >> 63 != 0 { a } else { reduced }
 }
 
+// Each word under the mask, which is all ones or zero.
+fn masked(a: Fp, mask: u64) -> Fp {
+    [a[0] & mask, a[1] & mask, a[2] & mask, a[3] & mask, a[4] & mask, a[5] & mask]
+}
+
+// reduce_once of the sum, chosen by a mask. The choice follows the data, so a
+// branch here is mispredicted about half of the time on fresh inputs.
 fn plus(a: Fp, b: Fp) -> Fp {
-    reduce_once(add_words(a, b))
+    let sum = add_words(a, b);
+    let reduced = diff(sum, MODULUS);
+    // For 0 <= sum < 2p the high bit of sum-p is precisely its borrow.
+    let keep = 0u64 -% (reduced[5] >> 63);
+    let take = !keep;
+    [
+        (sum[0] & keep) | (reduced[0] & take),
+        (sum[1] & keep) | (reduced[1] & take),
+        (sum[2] & keep) | (reduced[2] & take),
+        (sum[3] & keep) | (reduced[3] & take),
+        (sum[4] & keep) | (reduced[4] & take),
+        (sum[5] & keep) | (reduced[5] & take),
+    ]
 }
 
 fn neg(a: Fp) -> Fp {
     if a == ZERO { ZERO } else { diff(MODULUS, a) }
 }
+// The modulus is added back under a mask when the difference borrowed.
 fn sub(a: Fp, b: Fp) -> Fp {
     let d = diff(a, b);
-    if d[5] >> 63 != 0 { add_words(d, MODULUS) } else { d }
+    add_words(d, masked(MODULUS, 0u64 -% (d[5] >> 63)))
 }
 
 // Upper word of the exact unsigned product, using half-word products.
@@ -936,11 +956,7 @@ fn f2_sq(a: Fp2) -> Fp2 {
     // [0,2p), so each product is below 8p² < pR even when its first
     // operand is almost 4p. Montgomery reduction still needs one subtraction.
     let diff_words = diff(a.a, a.b);
-    let delta = if diff_words[5] >> 63 != 0 {
-        add_words(diff_words, TWICE_MODULUS)
-    } else {
-        diff_words
-    };
+    let delta = add_words(diff_words, masked(TWICE_MODULUS, 0u64 -% (diff_words[5] >> 63)));
     Fp2 { a: mul(add_words(a.a, a.b), delta), b: mul(add_words(a.a, a.a), a.b) }
 }
 fn scale(a: Fp2, b: Fp) -> Fp2 {
