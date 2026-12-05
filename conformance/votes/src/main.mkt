@@ -1,0 +1,150 @@
+// Vote batches. Commands on stdin, one byte each, followed by their operands:
+//   R n keys[48*n]            decode a roster; prints `R 1`, or `R 0` if a key is refused
+//   B                         start an empty batch
+//   V seat digest[32] sig[96] queue a vote; prints `F` only when the batch is full
+//   D from                    decide positions from..; prints `D combined decisions`
+//   S chosen[4]               sum positions (little-endian bit set); prints `S` and 192 decimal bytes, or `S -`
+fn fill(out: &mut [u8], n: usize) -> bool
+    uses io
+{
+    if n > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut roster = bls_min_pk::empty_roster();
+    let mut batch = bls_min_pk::new_votes();
+    let mut commands: usize = 0;
+    while commands < 4000000
+        decreases 4000000 - commands
+    {
+        let command = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if command == 82 {
+            let mut count = [0u8; 1];
+            let mut keys = [0u8; 1488];
+            let counted = fill(&mut count, 1);
+            let n = count[0] as usize;
+            if !counted || n > 31 {
+                return 1;
+            }
+            let read = fill(&mut keys, 48 * n);
+            if !read {
+                return 1;
+            }
+            roster = bls_min_pk::empty_roster();
+            let mut good = true;
+            let mut i: usize = 0;
+            while i < n
+                decreases n - i
+            {
+                let mut key = [0u8; 48];
+                let mut j: usize = 0;
+                while j < 48
+                    decreases 48 - j
+                {
+                    key[j] = keys[48 * i + j];
+                    j += 1;
+                }
+                let added = bls_min_pk::push_key(&mut roster, &key);
+                good = good && added;
+                i += 1;
+            }
+            print_str("R ");
+            print_uint(if good { 1 } else { 0 });
+            println();
+        } else if command == 66 {
+            batch = bls_min_pk::new_votes();
+        } else if command == 86 {
+            let mut seat = [0u8; 1];
+            let mut digest = [0u8; 32];
+            let mut sig = [0u8; 96];
+            let a = fill(&mut seat, 1);
+            let b = fill(&mut digest, 32);
+            let c = fill(&mut sig, 96);
+            if !a || !b || !c {
+                return 1;
+            }
+            let queued = bls_min_pk::push_vote(
+                &mut batch,
+                &roster,
+                seat[0] as usize,
+                &digest,
+                &sig,
+            );
+            if !queued {
+                print_str("F");
+                println();
+            }
+        } else if command == 68 {
+            let mut from = [0u8; 1];
+            let read = fill(&mut from, 1);
+            if !read {
+                return 1;
+            }
+            let decisions = bls_min_pk::decide_votes(&batch, from[0] as usize);
+            print_str("D ");
+            print_uint(if decisions.combined { 1 } else { 0 });
+            print_str(" ");
+            let mut i: usize = 0;
+            while i < 32
+                decreases 32 - i
+            {
+                print_uint(if decisions.valid[i] { 1 } else { 0 });
+                i += 1;
+            }
+            println();
+        } else if command == 83 {
+            let mut word = [0u8; 4];
+            let read = fill(&mut word, 4);
+            if !read {
+                return 1;
+            }
+            let chosen = (word[0] as u32)
+                | ((word[1] as u32) << 8)
+                | ((word[2] as u32) << 16)
+                | ((word[3] as u32) << 24);
+            print_str("S");
+            match bls_min_pk::sum_votes(&batch, chosen) {
+                Some(point) => {
+                    let mut i: usize = 0;
+                    while i < 192
+                        decreases 192 - i
+                    {
+                        print_str(" ");
+                        print_uint(point[i] as u64);
+                        i += 1;
+                    }
+                }
+                None => {
+                    print_str(" -");
+                }
+            }
+            println();
+        } else {
+            return 2;
+        }
+        commands += 1;
+    }
+    1
+}

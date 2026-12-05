@@ -147,6 +147,72 @@ pub struct BatchVerification {
     pub decisions: [bool; 128],
 }
 
+/// Up to 32 votes awaiting a decision. A vote is one signature by one seat of a
+/// roster checked by push_key over one 32-byte digest, hashed to G2 under the
+/// consensus proof-of-possession tag without augmentation; the batch hashes each
+/// distinct digest once. Votes may name different digests and different rosters.
+/// All fields are private.
+pub struct VoteBatch {
+    count: usize,
+    statements: usize,
+    admitted: [bool; 32],
+    groups: [u8; 32],
+    keys: [u64; 384],
+    sigs: [u64; 768],
+    digests: [u8; 1024],
+    points: [u64; 768],
+    transcript: [u8; 32],
+}
+
+pub fn new_votes() -> VoteBatch;
+
+/// Queue the signature of roster seat `seat` over `digest` at the next position.
+/// False means the batch holds 32 votes and the input was not consumed. A seat
+/// outside the roster, or a signature that is not a canonical, nonidentity,
+/// prime-subgroup compressed G2 point, takes a position whose decision is false.
+pub fn push_vote(
+    batch: &mut VoteBatch,
+    roster: &DecodedRoster,
+    seat: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool;
+
+/// valid[i] is the decision for position i: exactly
+/// verify_aggregate(key of the seat, 48, digest, signature), up to the soundness
+/// error of decide_votes. Positions that were not decided are false. combined
+/// records that one product accepted every admitted vote that was decided.
+#[derive(Copy)]
+pub struct VoteDecisions {
+    pub combined: bool,
+    pub valid: [bool; 32],
+}
+
+/// Decide the votes at positions `from` and later, in input order. The ordered
+/// transcript commits to each queued position's roster commitment, seat, digest
+/// and signature bytes; SHA-256 under a separate domain gives each position a
+/// 128-bit weight r. With two or more admitted votes and no zero weight the
+/// check is one product over the distinct digests s,
+///   prod_s e(sum_{i in s} r_i*PK_i, H_s) = e(g1, sum_i r_i*sigma_i).
+/// If every vote is valid the product is one, so a valid vote is never refused.
+/// If it is not one, the failing range is halved: the first half's product is
+/// tested and the second half's follows by division, so the search ends at one
+/// vote whose own relation fails (exactly: its weight is nonzero below the group
+/// order) and refuses only that vote. One product over the votes after it
+/// follows, and a second failure decides each of those on its own. A product
+/// that accepts an invalid vote requires sum_i r_i*d_i = 0 with some d_i nonzero
+/// in a group of prime order, which has probability at most 2^-128 over the
+/// weights in the random-oracle model for each of the at most 7 products of one
+/// decision.
+pub fn decide_votes(batch: &VoteBatch, from: usize) -> VoteDecisions;
+
+/// The sum of the admitted signatures at the positions selected by the bits of
+/// `chosen` (bit i for position i), as affine coordinates x.c1, x.c0, y.c1, y.c0,
+/// each 48 bytes big-endian. None when no position is selected, a selected
+/// position is unused or was refused at admission, or the sum is the identity.
+/// The caller selects positions that decide_votes accepted.
+pub fn sum_votes(batch: &VoteBatch, chosen: u32) -> Option<[u8; 192]>;
+
 /// Verify `count` signatures by one admitted key over 32-byte digests. `digests` holds the
 /// digests in order; `signatures[start + 96 * i ..]` holds the compressed signature of
 /// digest i. The decision is that of verifying every row on its own: each signature must

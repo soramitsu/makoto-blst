@@ -530,16 +530,36 @@ fn reduce_once(a: Fp) -> Fp {
     if reduced[5] >> 63 != 0 { a } else { reduced }
 }
 
+// Each word under the mask, which is all ones or zero.
+fn masked(a: Fp, mask: u64) -> Fp {
+    [a[0] & mask, a[1] & mask, a[2] & mask, a[3] & mask, a[4] & mask, a[5] & mask]
+}
+
+// reduce_once of the sum, chosen by a mask. The choice follows the data, so a
+// branch here is mispredicted about half of the time on fresh inputs.
 fn plus(a: Fp, b: Fp) -> Fp {
-    reduce_once(add_words(a, b))
+    let sum = add_words(a, b);
+    let reduced = diff(sum, MODULUS);
+    // For 0 <= sum < 2p the high bit of sum-p is precisely its borrow.
+    let keep = 0u64 -% (reduced[5] >> 63);
+    let take = !keep;
+    [
+        (sum[0] & keep) | (reduced[0] & take),
+        (sum[1] & keep) | (reduced[1] & take),
+        (sum[2] & keep) | (reduced[2] & take),
+        (sum[3] & keep) | (reduced[3] & take),
+        (sum[4] & keep) | (reduced[4] & take),
+        (sum[5] & keep) | (reduced[5] & take),
+    ]
 }
 
 fn neg(a: Fp) -> Fp {
     if a == ZERO { ZERO } else { diff(MODULUS, a) }
 }
+// The modulus is added back under a mask when the difference borrowed.
 fn sub(a: Fp, b: Fp) -> Fp {
     let d = diff(a, b);
-    if d[5] >> 63 != 0 { add_words(d, MODULUS) } else { d }
+    add_words(d, masked(MODULUS, 0u64 -% (d[5] >> 63)))
 }
 
 // Upper word of the exact unsigned product, using half-word products.
@@ -936,11 +956,7 @@ fn f2_sq(a: Fp2) -> Fp2 {
     // [0,2p), so each product is below 8p² < pR even when its first
     // operand is almost 4p. Montgomery reduction still needs one subtraction.
     let diff_words = diff(a.a, a.b);
-    let delta = if diff_words[5] >> 63 != 0 {
-        add_words(diff_words, TWICE_MODULUS)
-    } else {
-        diff_words
-    };
+    let delta = add_words(diff_words, masked(TWICE_MODULUS, 0u64 -% (diff_words[5] >> 63)));
     Fp2 { a: mul(add_words(a.a, a.b), delta), b: mul(add_words(a.a, a.a), a.b) }
 }
 fn scale(a: Fp2, b: Fp) -> Fp2 {
@@ -3198,6 +3214,517 @@ fn public_weight_split_keeps_the_65th_quotient_bit() {
     let max = [255u8; 16];
     let full = split_signature_weight(&max, 0);
     assert full == [0x2a80a932a94affffu64, 0x381204ca56cd56b5, 1];
+}
+
+// Single-signer votes. A committee member signs a statement (one 32-byte digest)
+// alone; many members sign the same statement. A batch hashes each distinct
+// statement to G2 once, takes each member's key decoded from the roster, and
+// decides its votes by one weighted pairing product.
+
+// Affine G2 as 24 consecutive Montgomery words: x.real, x.imag, y.real, y.imag.
+fn store_affine2(words: &mut [u64], slot: usize, p: G2) {
+    let at = 24 * slot;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        words[at + i] = p.x.a[i];
+        words[at + 6 + i] = p.x.b[i];
+        words[at + 12 + i] = p.y.a[i];
+        words[at + 18 + i] = p.y.b[i];
+        i += 1;
+    }
+}
+
+fn load_affine2(words: &[u64], slot: usize) -> G2 {
+    let at = 24 * slot;
+    let mut p = G2 { x: f2_zero(), y: f2_zero(), z: f2_one() };
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        p.x.a[i] = words[at + i];
+        p.x.b[i] = words[at + 6 + i];
+        p.y.a[i] = words[at + 12 + i];
+        p.y.b[i] = words[at + 18 + i];
+        i += 1;
+    }
+    p
+}
+
+pub fn new_votes() -> VoteBatch {
+    let tag = b"iroha/bls/vote-batch/v1";
+    VoteBatch {
+        count: 0,
+        statements: 0,
+        admitted: [false; 32],
+        groups: [0u8; 32],
+        keys: [0u64; 384],
+        sigs: [0u64; 768],
+        digests: [0u8; 1024],
+        points: [0u64; 768],
+        transcript: sha2::digest(&tag),
+    }
+}
+
+pub fn push_vote(
+    batch: &mut VoteBatch,
+    roster: &DecodedRoster,
+    seat: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    if batch.count >= 32 {
+        return false;
+    }
+    let position = batch.count;
+    let seated = roster.count <= 31 && seat < roster.count;
+    let mut state = sha2::new();
+    let header = [position as u8, roster.count as% u8, if seated { seat as u8 } else { 255u8 }];
+    sha2::update(&mut state, &batch.transcript);
+    sha2::update(&mut state, &header);
+    sha2::update(&mut state, &roster.commitment);
+    sha2::update(&mut state, &digest);
+    sha2::update(&mut state, &signature);
+    batch.transcript = sha2::finalize(&state);
+    batch.count += 1;
+    if !seated {
+        return true;
+    }
+    let sig = match decompress_signature(&signature) {
+        Some(p) => p,
+        None => {
+            return true;
+        }
+    };
+    // Fewer statements than positions are in use, so the next slot is free. Write
+    // the digest there, then hash it only if no earlier slot holds the same one.
+    let fresh = batch.statements;
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        batch.digests[32 * fresh + i] = digest[i];
+        i += 1;
+    }
+    let mut group = fresh;
+    let mut g: usize = 0;
+    while g < fresh
+        decreases fresh - g
+    {
+        if group == fresh && same_digest(&batch.digests, 32 * g, 32 * fresh) {
+            group = g;
+        }
+        g += 1;
+    }
+    if group == fresh {
+        let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+        let empty = b"";
+        match hash_point(&digest, 32, &dst, &empty) {
+            Some(h) => {
+                store_affine2(&mut batch.points, fresh, h);
+            }
+            None => {
+                return true;
+            }
+        }
+        batch.statements += 1;
+    }
+    store_key(&mut batch.keys, position, decoded_point(&roster, seat));
+    store_affine2(&mut batch.sigs, position, sig);
+    batch.groups[position] = group as u8;
+    batch.admitted[position] = true;
+    true
+}
+
+fn vote_weight(root: &[u8; 32], index: usize) -> [u8; 16] {
+    let tag = b"iroha/bls/vote-weight/v1";
+    let mut hash = sha2::new();
+    let position = [index as u8];
+    sha2::update(&mut hash, &tag);
+    sha2::update(&mut hash, &root);
+    sha2::update(&mut hash, &position);
+    let words = sha2::finalize(&hash);
+    let mut scalar = [0u8; 16];
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        scalar[i] = words[i];
+        i += 1;
+    }
+    scalar
+}
+
+// Bit `bit` of position i's big-endian 128-bit weight, most significant first.
+fn weight_bit(weights: &[u8; 512], i: usize, bit: usize) -> bool {
+    (weights[16 * i + bit / 8] & (128u8 >> ((bit % 8) as u32))) != 0
+}
+
+// e(PK, H) = e(g1, sigma) for the admitted vote at position i, without a weight.
+fn vote_alone(batch: &VoteBatch, i: usize) -> bool {
+    pairing_matches(
+        load_key(&batch.keys, i),
+        load_affine2(&batch.points, batch.groups[i] as usize),
+        load_affine2(&batch.sigs, i),
+    )
+}
+
+// Weighted sums over a range of admitted votes with their weights r: the sum of
+// r_i*sigma_i in G2 and, for each statement s of the batch, the sum of r_i*PK_i
+// over its votes in G1 (eighteen words each), all Jacobian. A statement without
+// a vote in the range has the identity.
+#[derive(Copy)]
+struct VoteSums {
+    sig: G2,
+    keys: [u64; 576],
+}
+
+fn store_jacobian(words: &mut [u64], slot: usize, p: G1) {
+    let at = 18 * slot;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        words[at + i] = p.x[i];
+        words[at + 6 + i] = p.y[i];
+        words[at + 12 + i] = p.z[i];
+        i += 1;
+    }
+}
+
+fn load_jacobian(words: &[u64], slot: usize) -> G1 {
+    let at = 18 * slot;
+    let mut p = g1_infinity();
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        p.x[i] = words[at + i];
+        p.y[i] = words[at + 6 + i];
+        p.z[i] = words[at + 12 + i];
+        i += 1;
+    }
+    p
+}
+
+fn no_sums() -> VoteSums {
+    VoteSums { sig: g2_infinity(), keys: [0u64; 576] }
+}
+
+// The sums over the admitted votes at positions lo..hi. Keys and signatures are
+// public affine points, so the additions follow the bits of the
+// transcript-derived weights; every vote shares one chain of doublings.
+fn vote_sums(batch: &VoteBatch, weights: &[u8; 512], lo: usize, hi: usize) -> VoteSums {
+    let mut sums = no_sums();
+    let mut s: usize = 0;
+    while s < batch.statements
+        decreases batch.statements - s
+    {
+        let mut present = false;
+        let mut i = lo;
+        while i < hi
+            decreases hi - i
+        {
+            if batch.admitted[i] && (batch.groups[i] as usize) == s {
+                present = true;
+            }
+            i += 1;
+        }
+        if present {
+            let mut acc = g1_infinity();
+            let mut bit: usize = 0;
+            while bit < 128
+                decreases 128 - bit
+            {
+                acc = g1_double(acc);
+                i = lo;
+                while i < hi
+                    decreases hi - i
+                {
+                    if batch.admitted[i]
+                        && (batch.groups[i] as usize) == s
+                        && weight_bit(&weights, i, bit) {
+                        acc = g1_add_affine(acc, load_key(&batch.keys, i));
+                    }
+                    i += 1;
+                }
+                bit += 1;
+            }
+            store_jacobian(&mut sums.keys, s, acc);
+        }
+        s += 1;
+    }
+    let mut sum = g2_infinity();
+    let mut bit: usize = 0;
+    while bit < 128
+        decreases 128 - bit
+    {
+        sum = g2_double(sum);
+        let mut i = lo;
+        while i < hi
+            decreases hi - i
+        {
+            if batch.admitted[i] && weight_bit(&weights, i, bit) {
+                sum = g2_add_affine(sum, load_affine2(&batch.sigs, i));
+            }
+            i += 1;
+        }
+        bit += 1;
+    }
+    sums.sig = sum;
+    sums
+}
+
+// a + b when `add`, a - b otherwise, for sums over disjoint ranges or over a
+// range and a part of it.
+fn combine_sums(a: &VoteSums, b: &VoteSums, statements: usize, add: bool) -> VoteSums {
+    let mut out = no_sums();
+    out.sig = g2_add(a.sig, if add { b.sig } else { g2_neg(b.sig) });
+    let mut s: usize = 0;
+    while s < statements
+        decreases statements - s
+    {
+        let q = load_jacobian(&b.keys, s);
+        let other = if add { q } else { G1 { x: q.x, y: neg(q.y), z: q.z } };
+        store_jacobian(&mut out.keys, s, g1_add(load_jacobian(&a.keys, s), other));
+        s += 1;
+    }
+    out
+}
+
+// The product of the relations of the votes behind the sums is one:
+//   prod_s e(sum_{i in s} r_i*PK_i, H_s) = e(g1, sum_i r_i*sigma_i).
+// For one vote this is its own relation, because its weight is nonzero below
+// the group order.
+fn sums_pass(batch: &VoteBatch, sums: &VoteSums) -> bool {
+    let mut keys = [0u64; 396];
+    let mut points = [0u64; 1188];
+    let mut terms: usize = 0;
+    let mut s: usize = 0;
+    while s < batch.statements
+        decreases batch.statements - s
+    {
+        let key = load_jacobian(&sums.keys, s);
+        if key.z != ZERO {
+            store_key(&mut keys, terms, g1_affine(key));
+            store_g2(&mut points, terms, load_affine2(&batch.points, s));
+            terms += 1;
+        }
+        s += 1;
+    }
+    if sums.sig.z != f2_zero() {
+        store_key(&mut keys, terms, G1 { x: X_GEN, y: neg(Y_GEN), z: ONE });
+        store_g2(&mut points, terms, g2_affine(sums.sig));
+        terms += 1;
+    }
+    batch_miller(&keys, &points, terms)
+}
+
+fn accept_range(batch: &VoteBatch, valid: &mut [bool; 32], lo: usize, hi: usize) {
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        valid[i] = batch.admitted[i];
+        i += 1;
+    }
+}
+
+fn decide_alone(batch: &VoteBatch, valid: &mut [bool; 32], lo: usize, hi: usize) {
+    let mut i = lo;
+    while i < hi
+        decreases hi - i
+    {
+        valid[i] = batch.admitted[i] && vote_alone(&batch, i);
+        i += 1;
+    }
+}
+
+pub fn decide_votes(batch: &VoteBatch, from: usize) -> VoteDecisions {
+    let mut valid = [false; 32];
+    if from >= batch.count {
+        return VoteDecisions { combined: false, valid: valid };
+    }
+    let mut weights = [0u8; 512];
+    let mut admitted: usize = 0;
+    let mut zero = false;
+    let mut i = from;
+    while i < batch.count
+        decreases batch.count - i
+    {
+        if batch.admitted[i] {
+            admitted += 1;
+            let r = vote_weight(&batch.transcript, i);
+            if r == [0u8; 16] {
+                zero = true;
+            }
+            let mut j: usize = 0;
+            while j < 16
+                decreases 16 - j
+            {
+                weights[16 * i + j] = r[j];
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    if zero || admitted < 2 {
+        decide_alone(&batch, &mut valid, from, batch.count);
+        return VoteDecisions { combined: false, valid: valid };
+    }
+    let all = vote_sums(&batch, &weights, from, batch.count);
+    if sums_pass(&batch, &all) {
+        accept_range(&batch, &mut valid, from, batch.count);
+        return VoteDecisions { combined: true, valid: valid };
+    }
+    // `failing` holds the sums of positions lo..hi, whose product is not one, and
+    // `later` the sums of the positions from hi on that are still undecided. The
+    // first half is summed and tested; the second half's sums follow by
+    // subtraction. The two products multiply to the range's, so when the first
+    // half's is one the second half's is not. A range of one position whose
+    // product is not one is an admitted vote whose relation does not hold.
+    let mut lo = from;
+    let mut hi = batch.count;
+    let mut failing = all;
+    let mut later = no_sums();
+    while hi - lo > 1
+        decreases hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        let first = vote_sums(&batch, &weights, lo, mid);
+        let second = combine_sums(&failing, &first, batch.statements, false);
+        if sums_pass(&batch, &first) {
+            accept_range(&batch, &mut valid, lo, mid);
+            lo = mid;
+            failing = second;
+        } else {
+            later = combine_sums(&later, &second, batch.statements, true);
+            hi = mid;
+            failing = first;
+        }
+    }
+    // Position lo is refused. One more product settles the positions after it
+    // when it was the only refused vote. A second refusal decides every
+    // remaining vote separately, which bounds the work an adversary can cause by
+    // the cost of separate verification plus the products above.
+    if sums_pass(&batch, &later) {
+        accept_range(&batch, &mut valid, hi, batch.count);
+    } else {
+        decide_alone(&batch, &mut valid, hi, batch.count);
+    }
+    VoteDecisions { combined: false, valid: valid }
+}
+
+fn put_fp(out: &mut [u8; 192], at: usize, x: Fp) {
+    let v = raw(x);
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        let k = 47 - i;
+        out[at + i] = (v[k / 8] >> ((8 * (k % 8)) as u32)) as% u8;
+        i += 1;
+    }
+}
+
+pub fn sum_votes(batch: &VoteBatch, chosen: u32) -> Option<[u8; 192]> {
+    if chosen == 0 {
+        return None;
+    }
+    let mut sum = g2_infinity();
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if ((chosen >> (i as u32)) & 1) != 0 {
+            if i >= batch.count || !batch.admitted[i] {
+                return None;
+            }
+            sum = g2_add_affine(sum, load_affine2(&batch.sigs, i));
+        }
+        i += 1;
+    }
+    if sum.z == f2_zero() {
+        return None;
+    }
+    let a = g2_affine(sum);
+    let mut out = [0u8; 192];
+    put_fp(&mut out, 0, a.x.b);
+    put_fp(&mut out, 48, a.x.a);
+    put_fp(&mut out, 96, a.y.b);
+    put_fp(&mut out, 144, a.y.a);
+    Some(out)
+}
+
+// Independent SHA-256 vectors for the first two positions of an empty batch.
+#[test]
+fn vote_weights_are_bound_to_the_root_and_position() {
+    let tag = b"iroha/bls/vote-batch/v1";
+    let root = sha2::digest(&tag);
+    let weight0 = vote_weight(&root, 0);
+    assert weight0
+        == [
+            0x31u8,
+            0xf4u8,
+            0x2bu8,
+            0x8du8,
+            0xe6u8,
+            0xbeu8,
+            0x96u8,
+            0xc7u8,
+            0x06u8,
+            0x2au8,
+            0xeeu8,
+            0x2cu8,
+            0x18u8,
+            0x19u8,
+            0x17u8,
+            0x8cu8,
+        ];
+    let weight1 = vote_weight(&root, 1);
+    assert weight1
+        == [
+            0x4bu8,
+            0xffu8,
+            0xbbu8,
+            0x91u8,
+            0x78u8,
+            0xc2u8,
+            0x31u8,
+            0x80u8,
+            0x6eu8,
+            0x1du8,
+            0x0eu8,
+            0x23u8,
+            0x61u8,
+            0x65u8,
+            0xa9u8,
+            0xebu8,
+        ];
+}
+
+#[test]
+fn refused_votes_take_positions_and_are_never_counted() {
+    let mut batch = new_votes();
+    let roster = empty_roster();
+    let digest = [7u8; 32];
+    let signature = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        let queued = push_vote(&mut batch, &roster, i, &digest, &signature);
+        assert queued;
+        i += 1;
+    }
+    let extra = push_vote(&mut batch, &roster, 0, &digest, &signature);
+    assert !extra && batch.count == 32 && batch.statements == 0;
+    let decisions = decide_votes(&batch, 0);
+    assert !decisions.combined && decisions.valid == [false; 32];
+    let nothing = sum_votes(&batch, 0);
+    let refused = sum_votes(&batch, 1);
+    assert nothing == None && refused == None;
 }
 
 // One key, several digests. For signatures s_i by one key over digests m_i the relation
