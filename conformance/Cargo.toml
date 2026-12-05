@@ -13,6 +13,10 @@ path = "reference.rs"
 name = "pair-reference"
 path = "pairs/reference.rs"
 
+[[bin]]
+name = "same-key-reference"
+path = "same_key/reference.rs"
+
 [dependencies]
 blst = "=0.3.17"
 
