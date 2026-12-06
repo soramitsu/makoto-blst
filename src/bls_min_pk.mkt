@@ -3807,6 +3807,11 @@ fn same_key_root(
 
 fn same_key_weight(root: &[u8; 32], index: usize) -> [u8; 16] {
     let tag = b"iroha/bls/same-key-weight/v1";
+    row_weight(&tag, &root, index)
+}
+
+// The first 128 bits of SHA-256(tag || root || be32(index)).
+fn row_weight(tag: &[u8], root: &[u8; 32], index: usize) -> [u8; 16] {
     let position = big_endian_32(index);
     let mut hash = sha2::new();
     sha2::update(&mut hash, &tag);
@@ -3898,8 +3903,10 @@ struct SameKeySums {
 // point, a digest does not map to the curve or a weight is zero: the caller then decides
 // every row on its own.
 fn same_key_sums(
+    tag: &[u8],
     root: &[u8; 32],
     digests: &[u8],
+    first: usize,
     signatures: &[u8],
     start: usize,
     count: usize,
@@ -3923,7 +3930,7 @@ fn same_key_sums(
         {
             let row = done + i;
             let bytes = signature_at(&signatures, start + 96 * row);
-            let digest = digest_at(&digests, row);
+            let digest = digest_at(&digests, first + row);
             let admitted = decompress_signature(&bytes);
             let image = mapped_sum(&digest);
             let sig = match admitted {
@@ -3938,7 +3945,7 @@ fn same_key_sums(
                     return None;
                 }
             };
-            let r = same_key_weight(&root, row);
+            let r = row_weight(&tag, &root, row);
             if r == [0u8; 16] {
                 return None;
             }
@@ -3972,7 +3979,8 @@ fn same_key_product(
     count: usize,
 ) -> bool {
     let root = same_key_root(&key, &digests, &signatures, start, count);
-    let sums = match same_key_sums(&root, &digests, &signatures, start, count) {
+    let tag = b"iroha/bls/same-key-weight/v1";
+    let sums = match same_key_sums(&tag, &root, &digests, 0, &signatures, start, count) {
         Some(v) => v,
         None => {
             return false;
@@ -4021,6 +4029,682 @@ pub fn verify_same_key(
         i += 1;
     }
     true
+}
+
+// Every input of the decision in order: the roster commitment and size, the seat, the rows,
+// then the certificate's signer bitmap, digest and signature. The certificate keeps weight one,
+// so a row weight is fixed only after the certificate signature is: changing it to cancel a
+// weighted row offset redraws every weight.
+fn certified_root(
+    roster: &DecodedRoster,
+    seat: usize,
+    digests: &[u8],
+    first: usize,
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> [u8; 32] {
+    let tag = b"iroha/bls/certified-rows/v1";
+    let mut state = sha2::new();
+    sha2::update(&mut state, &tag);
+    let size = big_endian_32(roster.count);
+    let position = big_endian_32(seat);
+    let rows = big_endian_32(count);
+    sha2::update(&mut state, &roster.commitment);
+    sha2::update(&mut state, &size);
+    sha2::update(&mut state, &position);
+    sha2::update(&mut state, &rows);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let row = digest_at(&digests, first + i);
+        let sig = signature_at(&signatures, start + 96 * i);
+        sha2::update(&mut state, &row);
+        sha2::update(&mut state, &sig);
+        i += 1;
+    }
+    let width = big_endian_32(used);
+    sha2::update(&mut state, &width);
+    let mut map = [0u8; 4];
+    i = 0;
+    while i < used && i < 4
+        decreases 4 - i
+    {
+        map[i] = bitmap[i];
+        i += 1;
+    }
+    sha2::update(&mut state, &map);
+    sha2::update(&mut state, &digest);
+    sha2::update(&mut state, &signature);
+    sha2::finalize(&state)
+}
+
+fn rows_alone(
+    point: G1,
+    digests: &[u8],
+    first: usize,
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let row = digest_at(&digests, first + i);
+        let sig = signature_at(&signatures, start + 96 * i);
+        if !verify_common_key(point, &row, &sig) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// e(PK_seat, clear(sum r_i Q_i)) e(APK, H_c) e(-g1, sum r_i s_i + s_c) = 1 in one Miller loop.
+fn certified_product(
+    point: G1,
+    aggregate: G1,
+    certificate: G2,
+    image: G2,
+    root: &[u8; 32],
+    digests: &[u8],
+    first: usize,
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    let tag = b"iroha/bls/certified-rows-weight/v1";
+    let sums = match same_key_sums(&tag, &root, &digests, first, &signatures, start, count) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let message = clear_cofactor(sums.hashes);
+    let total = g2_add(sums.signatures, certificate);
+    if message.z == f2_zero() || total.z == f2_zero() {
+        return false;
+    }
+    let mut keys = [0u64; 36];
+    let mut points = [0u64; 108];
+    store_key(&mut keys, 0, point);
+    store_key(&mut keys, 1, aggregate);
+    store_key(&mut keys, 2, G1 { x: X_GEN, y: neg(Y_GEN), z: ONE });
+    store_g2(&mut points, 0, g2_affine(message));
+    store_g2(&mut points, 1, image);
+    store_g2(&mut points, 2, g2_affine(total));
+    batch_miller(&keys, &points, 3)
+}
+
+pub fn verify_certified_rows(
+    roster: &DecodedRoster,
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    certified_rows_at(
+        &roster,
+        seat,
+        &digests,
+        0,
+        &signatures,
+        start,
+        count,
+        &bitmap,
+        used,
+        &digest,
+        &signature,
+    )
+}
+
+// verify_certified_rows with the row digests read from element `first` of `digests`.
+fn certified_rows_at(
+    roster: &DecodedRoster,
+    seat: usize,
+    digests: &[u8],
+    first: usize,
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    if count == 0
+        || seat >= roster.count
+        || first > digests.len() / 32
+        || count > digests.len() / 32 - first
+        || start > signatures.len()
+        || count > (signatures.len() - start) / 96 {
+        return false;
+    }
+    // The certificate alone: its decision is exactly verify_selected's.
+    let aggregate = match selected_key(&roster, &bitmap, used) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let certificate = match decompress_signature(&signature) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let dst = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let empty = b"";
+    let image = match hash_point(&digest, digest.len(), &dst, &empty) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let point = decoded_point(&roster, seat);
+    let root = certified_root(
+        &roster,
+        seat,
+        &digests,
+        first,
+        &signatures,
+        start,
+        count,
+        &bitmap,
+        used,
+        &digest,
+        &signature,
+    );
+    if certified_product(
+        point,
+        aggregate,
+        certificate,
+        image,
+        &root,
+        &digests,
+        first,
+        &signatures,
+        start,
+        count,
+    ) {
+        return true;
+    }
+    // The product failed or could not be formed: decide the certificate and every row on
+    // its own, so a rejection never rests on the weights.
+    pairing_matches(aggregate, image, certificate)
+        && rows_alone(point, &digests, first, &signatures, start, count)
+}
+
+pub fn new_certified_batch() -> CertifiedBatch {
+    CertifiedBatch {
+        blocks: 0,
+        elements: 0,
+        refused: [false; 64],
+        seats: [0usize; 64],
+        widths: [0usize; 64],
+        bitmaps: [0u8; 256],
+        starts: [0usize; 65],
+        digests: [0u8; 16384],
+        signatures: [0u8; 49152],
+    }
+}
+
+pub fn certified_room(batch: &CertifiedBatch, statements: usize) -> bool {
+    batch.blocks < 64 && statements >= 1 && statements <= 512 - batch.elements
+}
+
+pub fn push_certified(
+    batch: &mut CertifiedBatch,
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    if batch.blocks >= 64 {
+        return false;
+    }
+    let b = batch.blocks;
+    let at = batch.elements;
+    let consistent = count > 0
+        && count <= digests.len() / 32
+        && start <= signatures.len()
+        && count <= (signatures.len() - start) / 96
+        && used <= 4
+        && used <= bitmap.len();
+    if consistent && count >= 512 - at {
+        return false;
+    }
+    batch.seats[b] = seat;
+    batch.widths[b] = used;
+    batch.refused[b] = !consistent;
+    if consistent {
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            let mut j: usize = 0;
+            while j < 96
+                decreases 96 - j
+            {
+                if j < 32 {
+                    batch.digests[32 * (at + i) + j] = digests[32 * i + j];
+                }
+                batch.signatures[96 * (at + i) + j] = signatures[start + 96 * i + j];
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < 96
+            decreases 96 - j
+        {
+            if j < 32 {
+                batch.digests[32 * (at + count) + j] = digest[j];
+            }
+            batch.signatures[96 * (at + count) + j] = signature[j];
+            j += 1;
+        }
+        i = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            batch.bitmaps[4 * b + i] = if i < used { bitmap[i] } else { 0 };
+            i += 1;
+        }
+        batch.elements = at + count + 1;
+    }
+    batch.starts[b + 1] = batch.elements;
+    batch.blocks = b + 1;
+    true
+}
+
+fn batch_bitmap(batch: &CertifiedBatch, b: usize) -> [u8; 4] {
+    [
+        batch.bitmaps[4 * b],
+        batch.bitmaps[4 * b + 1],
+        batch.bitmaps[4 * b + 2],
+        batch.bitmaps[4 * b + 3],
+    ]
+}
+
+// Block b's own transcript root (certified_root), its rows starting at element `first`.
+fn batch_block_root(batch: &CertifiedBatch, roster: &DecodedRoster, b: usize) -> [u8; 32] {
+    let first = batch.starts[b];
+    let count = batch.starts[b + 1] - first - 1;
+    let bitmap = batch_bitmap(&batch, b);
+    let digest = digest_at(&batch.digests, first + count);
+    let signature = signature_at(&batch.signatures, 96 * (first + count));
+    certified_root(
+        &roster,
+        batch.seats[b],
+        &batch.digests,
+        first,
+        &batch.signatures,
+        96 * first,
+        count,
+        &bitmap,
+        batch.widths[b],
+        &digest,
+        &signature,
+    )
+}
+
+fn batch_block_alone(batch: &CertifiedBatch, roster: &DecodedRoster, b: usize) -> bool {
+    if batch.refused[b] {
+        return false;
+    }
+    let first = batch.starts[b];
+    let count = batch.starts[b + 1] - first - 1;
+    let bitmap = batch_bitmap(&batch, b);
+    let digest = digest_at(&batch.digests, first + count);
+    let signature = signature_at(&batch.signatures, 96 * (first + count));
+    certified_rows_at(
+        &roster,
+        batch.seats[b],
+        &batch.digests,
+        first,
+        &batch.signatures,
+        96 * first,
+        count,
+        &bitmap,
+        batch.widths[b],
+        &digest,
+        &signature,
+    )
+}
+
+// Up to sixteen weighted points awaiting one weighted_sum.
+struct WeightedChunk {
+    points: [u64; 576],
+    weights: [u8; 256],
+    count: usize,
+}
+
+fn empty_chunk() -> WeightedChunk {
+    WeightedChunk { points: [0u64; 576], weights: [0u8; 256], count: 0 }
+}
+
+fn chunk_flush(chunk: &mut WeightedChunk, total: G2) -> G2 {
+    if chunk.count == 0 {
+        return total;
+    }
+    let part = weighted_sum(&chunk.points, &chunk.weights, chunk.count, 128);
+    chunk.count = 0;
+    g2_add(total, part)
+}
+
+fn chunk_push(chunk: &mut WeightedChunk, total: G2, point: G2, weight: &[u8; 16]) -> G2 {
+    let n = chunk.count;
+    store_g2(&mut chunk.points, n, point);
+    let mut j: usize = 0;
+    while j < 16
+        decreases 16 - j
+    {
+        chunk.weights[16 * n + j] = weight[j];
+        j += 1;
+    }
+    chunk.count = n + 1;
+    if chunk.count < 16 {
+        return total;
+    }
+    let flushed = chunk_flush(&mut chunk, total);
+    flushed
+}
+
+// The transcript of the whole batch: SHA-256 over the block count and every block's own root
+// (batch_block_root, which covers the roster commitment and size, the seat, the rows, the signer
+// bitmap and the certificate), in queue order.
+fn certified_batch_root(batch: &CertifiedBatch, roster: &DecodedRoster) -> [u8; 32] {
+    let tag = b"iroha/bls/certified-batch/v1";
+    let mut state = sha2::new();
+    let blocks = big_endian_32(batch.blocks);
+    sha2::update(&mut state, &tag);
+    sha2::update(&mut state, &blocks);
+    let mut b: usize = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        let block_root = batch_block_root(&batch, &roster, b);
+        sha2::update(&mut state, &block_root);
+        b += 1;
+    }
+    sha2::finalize(&state)
+}
+
+// The batch transcript and the weight of every element: element starts[b] + i is statement i of
+// block b, and i = count its certificate. False, so that every block is decided on its own, when a
+// block was refused, a seat is outside the roster or a weight is zero.
+fn certified_weights(batch: &CertifiedBatch, roster: &DecodedRoster, weights: &mut [u8]) -> bool {
+    let mut b: usize = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        if batch.refused[b] || batch.seats[b] >= roster.count {
+            return false;
+        }
+        b += 1;
+    }
+    let root = certified_batch_root(&batch, &roster);
+    let weight_tag = b"iroha/bls/certified-batch-weight/v1";
+    b = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        let first = batch.starts[b];
+        let count = batch.starts[b + 1] - first - 1;
+        let mut i: usize = 0;
+        while i <= count
+            decreases count + 1 - i
+        {
+            let r = row_weight(&weight_tag, &root, 2048 * b + i);
+            if r == [0u8; 16] {
+                return false;
+            }
+            let mut j: usize = 0;
+            while j < 16
+                decreases 16 - j
+            {
+                weights[16 * (first + i) + j] = r[j];
+                j += 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    true
+}
+
+fn element_weight(weights: &[u8], element: usize) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    let mut j: usize = 0;
+    while j < 16
+        decreases 16 - j
+    {
+        r[j] = weights[16 * element + j];
+        j += 1;
+    }
+    r
+}
+
+// sum r Q over the row statements of the blocks proposed by `seat`, before cofactor clearing.
+fn certified_seat_sum(batch: &CertifiedBatch, weights: &[u8], seat: usize) -> Option<G2> {
+    let mut chunk = empty_chunk();
+    let mut total = g2_infinity();
+    let mut b: usize = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        if batch.seats[b] == seat {
+            let first = batch.starts[b];
+            let count = batch.starts[b + 1] - first - 1;
+            let mut i: usize = 0;
+            while i < count
+                decreases count - i
+            {
+                let digest = digest_at(&batch.digests, first + i);
+                let image = match mapped_sum(&digest) {
+                    Some(v) => v,
+                    None => {
+                        return None;
+                    }
+                };
+                let r = element_weight(&weights, first + i);
+                total = chunk_push(&mut chunk, total, image, &r);
+                i += 1;
+            }
+        }
+        b += 1;
+    }
+    let done = chunk_flush(&mut chunk, total);
+    Some(done)
+}
+
+// sum r Q over the certificates of block `from` and every later block with the same signers.
+fn certified_signer_sum(batch: &CertifiedBatch, weights: &[u8], from: usize) -> Option<G2> {
+    let mut chunk = empty_chunk();
+    let mut total = g2_infinity();
+    let mut b = from;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        if batch.widths[b] == batch.widths[from]
+            && batch_bitmap(&batch, b) == batch_bitmap(&batch, from) {
+            let at = batch.starts[b + 1] - 1;
+            let digest = digest_at(&batch.digests, at);
+            let image = match mapped_sum(&digest) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            let r = element_weight(&weights, at);
+            total = chunk_push(&mut chunk, total, image, &r);
+        }
+        b += 1;
+    }
+    let done = chunk_flush(&mut chunk, total);
+    Some(done)
+}
+
+// sum r s over every statement and certificate signature, each admitted on its own first.
+fn certified_signature_sum(batch: &CertifiedBatch, weights: &[u8]) -> Option<G2> {
+    let mut chunk = empty_chunk();
+    let mut total = g2_infinity();
+    let mut e: usize = 0;
+    while e < batch.elements
+        decreases batch.elements - e
+    {
+        let bytes = signature_at(&batch.signatures, 96 * e);
+        let sig = match decompress_signature(&bytes) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let r = element_weight(&weights, e);
+        total = chunk_push(&mut chunk, total, sig, &r);
+        e += 1;
+    }
+    let done = chunk_flush(&mut chunk, total);
+    Some(done)
+}
+
+// prod_seat e(PK_seat, clear(M_seat)) prod_signers e(APK, clear(N_signers)) e(-g1, S) = 1.
+fn certified_batch_product(batch: &CertifiedBatch, roster: &DecodedRoster) -> bool {
+    let mut weights = [0u8; 8192];
+    let weighted = certified_weights(&batch, &roster, &mut weights);
+    if !weighted {
+        return false;
+    }
+    let mut keys = [0u64; 1152];
+    let mut points = [0u64; 3456];
+    let mut pairs: usize = 0;
+    let mut seat: usize = 0;
+    while seat < roster.count
+        decreases roster.count - seat
+    {
+        let mut proposes = false;
+        let mut b: usize = 0;
+        while b < batch.blocks
+            decreases batch.blocks - b
+        {
+            if batch.seats[b] == seat {
+                proposes = true;
+            }
+            b += 1;
+        }
+        if proposes {
+            let sum = match certified_seat_sum(&batch, &weights, seat) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            let message = clear_cofactor(sum);
+            if message.z == f2_zero() {
+                return false;
+            }
+            store_key(&mut keys, pairs, decoded_point(&roster, seat));
+            store_g2(&mut points, pairs, g2_affine(message));
+            pairs += 1;
+        }
+        seat += 1;
+    }
+    let mut b: usize = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        let mut earlier = false;
+        let mut a: usize = 0;
+        while a < b
+            decreases b - a
+        {
+            if batch.widths[a] == batch.widths[b]
+                && batch_bitmap(&batch, a) == batch_bitmap(&batch, b) {
+                earlier = true;
+            }
+            a += 1;
+        }
+        if !earlier {
+            let bitmap = batch_bitmap(&batch, b);
+            let aggregate = match selected_key(&roster, &bitmap, batch.widths[b]) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            let sum = match certified_signer_sum(&batch, &weights, b) {
+                Some(v) => v,
+                None => {
+                    return false;
+                }
+            };
+            let message = clear_cofactor(sum);
+            if message.z == f2_zero() {
+                return false;
+            }
+            store_key(&mut keys, pairs, aggregate);
+            store_g2(&mut points, pairs, g2_affine(message));
+            pairs += 1;
+        }
+        b += 1;
+    }
+    let total = match certified_signature_sum(&batch, &weights) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    if total.z == f2_zero() {
+        return false;
+    }
+    store_key(&mut keys, pairs, G1 { x: X_GEN, y: neg(Y_GEN), z: ONE });
+    store_g2(&mut points, pairs, g2_affine(total));
+    pairs += 1;
+    batch_miller(&keys, &points, pairs)
+}
+
+pub fn decide_certified(batch: &CertifiedBatch, roster: &DecodedRoster) -> CertifiedDecisions {
+    let mut out = CertifiedDecisions { combined: false, valid: [false; 64] };
+    if batch.blocks == 0 {
+        return out;
+    }
+    if certified_batch_product(&batch, &roster) {
+        let mut b: usize = 0;
+        while b < batch.blocks
+            decreases batch.blocks - b
+        {
+            out.valid[b] = true;
+            b += 1;
+        }
+        out.combined = true;
+        return out;
+    }
+    // The product failed or could not be formed: decide every block on its own, in order.
+    let mut b: usize = 0;
+    while b < batch.blocks
+        decreases batch.blocks - b
+    {
+        out.valid[b] = batch_block_alone(&batch, &roster, b);
+        b += 1;
+    }
+    out
 }
 
 // Rust blst 0.3.17 signatures by one key over three digests (conformance/same_key/reference.rs
@@ -4881,6 +5565,232 @@ fn same_key_weights_commit_to_the_count_key_digests_and_signatures() {
     assert fewer != root && rekeyed != root && redigested != root && shifted != fewer;
 }
 
+// The transcript binds the rows and every certificate field: the bitmap width and bytes, the
+// digest and the signature. Values from Python hashlib for an empty roster (commitment zero).
+#[test]
+fn certified_weights_commit_to_the_rows_and_the_certificate() {
+    let roster = empty_roster();
+    let digests = [1u8; 32];
+    let signatures = [2u8; 96];
+    let bitmap = [7u8, 0, 0, 0];
+    let digest = [3u8; 32];
+    let signature = [4u8; 96];
+    let root = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let expected: [u8; 32] = [
+        9,
+        103,
+        205,
+        142,
+        212,
+        251,
+        159,
+        219,
+        241,
+        105,
+        44,
+        41,
+        21,
+        241,
+        90,
+        191,
+        177,
+        205,
+        208,
+        166,
+        78,
+        251,
+        229,
+        194,
+        48,
+        234,
+        183,
+        67,
+        198,
+        209,
+        184,
+        208,
+    ];
+    let tag = b"iroha/bls/certified-rows-weight/v1";
+    let weight = row_weight(&tag, &root, 0);
+    let first: [u8; 16] = [
+        165,
+        122,
+        246,
+        225,
+        130,
+        13,
+        226,
+        76,
+        166,
+        78,
+        33,
+        47,
+        245,
+        140,
+        45,
+        181,
+    ];
+    assert root == expected && weight == first;
+    let other_bitmap = [3u8, 0, 0, 0];
+    let mut other_digest = digest;
+    other_digest[31] = 9;
+    let mut other_signature = signature;
+    other_signature[0] = 5;
+    let mut other_rows = signatures;
+    other_rows[95] = 1;
+    let rebitmapped = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &other_bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let widened = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        2,
+        &digest,
+        &signature,
+    );
+    let redigested = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        1,
+        &other_digest,
+        &signature,
+    );
+    let resigned = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &other_signature,
+    );
+    let rerowed = certified_root(
+        &roster,
+        0,
+        &digests,
+        0,
+        &other_rows,
+        0,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let reseated = certified_root(
+        &roster,
+        1,
+        &digests,
+        0,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    assert rebitmapped != root && widened != root && redigested != root;
+    assert resigned != root && rerowed != root && reseated != root;
+}
+
+#[test]
+fn certified_rows_refuse_inconsistent_extents_and_seats() {
+    let roster = empty_roster();
+    let digests = [7u8; 64];
+    let signatures = [0u8; 192];
+    let bitmap = [1u8, 0, 0, 0];
+    let digest = [3u8; 32];
+    let signature = [0u8; 96];
+    let empty = verify_certified_rows(
+        &roster,
+        0,
+        &digests,
+        &signatures,
+        0,
+        0,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let seat = verify_certified_rows(
+        &roster,
+        0,
+        &digests,
+        &signatures,
+        0,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let digests_short = verify_certified_rows(
+        &roster,
+        0,
+        &digests,
+        &signatures,
+        0,
+        3,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let past = verify_certified_rows(
+        &roster,
+        0,
+        &digests,
+        &signatures,
+        193,
+        1,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    assert !empty && !seat && !digests_short && !past;
+}
+
 #[test]
 fn same_key_batch_refuses_inconsistent_extents_and_keys() {
     let key = [0u8; 48];
@@ -4919,4 +5829,170 @@ fn weighted_sum_applies_each_weight_to_its_point() {
     let same_x = f2_mul(sum.x, ze) == f2_mul(expected.x, zs);
     let same_y = f2_mul(sum.y, f2_mul(ze, expected.z)) == f2_mul(expected.y, f2_mul(zs, sum.z));
     assert same_x && same_y;
+}
+
+fn filled(value: u8, length: usize, out: &mut [u8], at: usize) {
+    let mut i: usize = 0;
+    while i < length
+        decreases length - i
+    {
+        out[at + i] = value;
+        i += 1;
+    }
+}
+
+// The batch transcript and an element weight pinned to independent SHA-256 values (Python
+// hashlib over the same bytes): block 0 by seat 0 with rows (5^32, 7^96), (6^32, 8^96), bitmap 3,
+// certificate (9^32, 10^96); block 1 by seat 1 with row (11^32, 12^96), bitmap 5, certificate
+// (13^32, 14^96); an empty roster (commitment zero, size zero). The weight is that of block 1's
+// certificate (index 2048 + 1). Exchanging the blocks changes the root.
+#[test]
+fn certified_batch_weights_commit_to_every_block_in_order() {
+    let roster = empty_roster();
+    let mut d0 = [0u8; 64];
+    let mut s0 = [0u8; 192];
+    filled(5, 32, &mut d0, 0);
+    filled(6, 32, &mut d0, 32);
+    filled(7, 96, &mut s0, 0);
+    filled(8, 96, &mut s0, 96);
+    let mut d1 = [0u8; 32];
+    let mut s1 = [0u8; 96];
+    filled(11, 32, &mut d1, 0);
+    filled(12, 96, &mut s1, 0);
+    let mut c0 = [0u8; 32];
+    let mut sig0 = [0u8; 96];
+    let mut c1 = [0u8; 32];
+    let mut sig1 = [0u8; 96];
+    filled(9, 32, &mut c0, 0);
+    filled(10, 96, &mut sig0, 0);
+    filled(13, 32, &mut c1, 0);
+    filled(14, 96, &mut sig1, 0);
+    let three = [3u8, 0, 0, 0];
+    let five = [5u8, 0, 0, 0];
+    let mut batch = new_certified_batch();
+    let first = push_certified(&mut batch, 0, &d0, &s0, 0, 2, &three, 1, &c0, &sig0);
+    let second = push_certified(&mut batch, 1, &d1, &s1, 0, 1, &five, 1, &c1, &sig1);
+    let root = certified_batch_root(&batch, &roster);
+    let expected: [u8; 32] = [
+        142,
+        127,
+        101,
+        46,
+        27,
+        114,
+        148,
+        104,
+        221,
+        18,
+        208,
+        174,
+        119,
+        210,
+        114,
+        166,
+        25,
+        160,
+        94,
+        74,
+        245,
+        85,
+        106,
+        201,
+        185,
+        18,
+        143,
+        207,
+        103,
+        100,
+        119,
+        182,
+    ];
+    let tag = b"iroha/bls/certified-batch-weight/v1";
+    let weight = row_weight(&tag, &root, 2049);
+    let pinned: [u8; 16] = [83, 241, 225, 9, 32, 211, 174, 38, 176, 86, 40, 83, 36, 111, 197, 230];
+    let mut swapped = new_certified_batch();
+    let later = push_certified(&mut swapped, 1, &d1, &s1, 0, 1, &five, 1, &c1, &sig1);
+    let earlier = push_certified(&mut swapped, 0, &d0, &s0, 0, 2, &three, 1, &c0, &sig0);
+    let other = certified_batch_root(&swapped, &roster);
+    assert first && second && later && earlier;
+    assert root == expected && weight == pinned && other != root;
+}
+
+// Capacity: 64 blocks of seven statements and a certificate fill the 512 elements; a full batch
+// does not consume its input. A block with inconsistent extents and a seat outside the roster take
+// positions that are refused without any pairing, and the other blocks are still decided alone.
+#[test]
+fn certified_batches_bound_capacity_and_refuse_without_a_product() {
+    let roster = empty_roster();
+    let digests = [7u8; 224];
+    let signatures = [0u8; 672];
+    let bitmap = [7u8, 0, 0, 0];
+    let digest = [1u8; 32];
+    let signature = [0u8; 96];
+    let mut batch = new_certified_batch();
+    let roomy = certified_room(&batch, 8);
+    let mut b: usize = 0;
+    let mut all = true;
+    while b < 64
+        decreases 64 - b
+    {
+        let queued = push_certified(
+            &mut batch,
+            0,
+            &digests,
+            &signatures,
+            0,
+            7,
+            &bitmap,
+            1,
+            &digest,
+            &signature,
+        );
+        all = all && queued;
+        b += 1;
+    }
+    let overflow = push_certified(
+        &mut batch,
+        0,
+        &digests,
+        &signatures,
+        0,
+        7,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let full = !certified_room(&batch, 1) && !overflow;
+    let mut mixed = new_certified_batch();
+    let wide = push_certified(
+        &mut mixed,
+        0,
+        &digests,
+        &signatures,
+        0,
+        8,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let outside = push_certified(
+        &mut mixed,
+        3,
+        &digests,
+        &signatures,
+        0,
+        7,
+        &bitmap,
+        1,
+        &digest,
+        &signature,
+    );
+    let decisions = decide_certified(&mixed, &roster);
+    let none = new_certified_batch();
+    let empty = decide_certified(&none, &roster);
+    assert roomy && all && full && wide && outside;
+    assert !decisions.combined && !decisions.valid[0] && !decisions.valid[1];
+    assert !empty.combined && !empty.valid[0];
 }

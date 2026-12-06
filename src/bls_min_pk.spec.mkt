@@ -238,3 +238,105 @@ pub fn verify_same_key(
     start: usize,
     count: usize,
 ) -> bool;
+
+/// Verify a commit certificate and `count` signatures by one seat of the same roster together.
+/// The decision is exactly verify_selected(roster, bitmap, used, digest, signature) and, for
+/// every row i, the verification of the compressed signature at `signatures[start + 96 * i ..]`
+/// over digest i under the decoded key of `seat` (canonical, nonidentity, prime-subgroup
+/// signature; e(PK_seat, H(m_i)) = e(g1, s_i) under the POP suite), as verify_same_key decides
+/// them. The key of `seat` and the certificate's signer keys were checked by push_key.
+/// It is first checked with one pairing product over three pairs,
+///   e(PK_seat, clear(sum r_i Q_i)) e(APK, H_c) = e(g1, sum r_i s_i + s_c),
+/// where Q_i is digest i mapped to the twist, APK the sum of the selected keys, H_c the hashed
+/// certificate digest and s_c its signature, which keeps weight one. r_i is the first 128 bits of
+/// SHA-256("iroha/bls/certified-rows-weight/v1" || root || be32(i)), and root is
+/// SHA-256("iroha/bls/certified-rows/v1" || roster commitment || be32(seats) || be32(seat) ||
+/// be32(count) || m_0 || s_0 || ... || be32(used) || bitmap zero-padded to 4 bytes || digest ||
+/// signature). Writing d_i = s_i - [sk_seat]H(m_i) and d_c = s_c - [sk_APK]H_c, elements of the
+/// prime-order subgroup, the product holds exactly when sum r_i d_i + d_c = 0. If only d_c is
+/// nonzero it fails; if some d_j is nonzero, the weights are fixed only after every row, the
+/// certificate signature, digest and signer keys are (random-oracle model), so at most one value
+/// of r_j satisfies it: probability at most 2^-128 per transcript evaluated. Cancelling a row
+/// offset against the certificate signature (s_j + delta, s_c - r_j delta) therefore fails,
+/// because the new s_c redraws r_j. A product that fails or cannot be formed (an inadmissible
+/// row signature, a zero weight, an identity sum) decides the certificate and every row on its
+/// own, so a rejection never rests on the weights. An inadmissible certificate signature, an
+/// invalid bitmap or an identity aggregate key is refused before any product.
+pub fn verify_certified_rows(
+    roster: &DecodedRoster,
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool;
+
+/// Up to 64 blocks of verify_certified_rows inputs awaiting one decision: at most 512 statements
+/// in all, each block's rows followed by its certificate. All fields are private.
+pub struct CertifiedBatch {
+    blocks: usize,
+    elements: usize,
+    refused: [bool; 64],
+    seats: [usize; 64],
+    widths: [usize; 64],
+    bitmaps: [u8; 256],
+    starts: [usize; 65],
+    digests: [u8; 16384],
+    signatures: [u8; 49152],
+}
+
+pub fn new_certified_batch() -> CertifiedBatch;
+
+/// True when one more block of `statements` = count + 1 statements (its rows and certificate)
+/// fits, so that push_certified consumes it.
+pub fn certified_room(batch: &CertifiedBatch, statements: usize) -> bool;
+
+/// Queue one block's verify_certified_rows inputs at the next position. False means the batch
+/// holds 64 blocks or has no room for count + 1 statements, and the input was not consumed; a
+/// block of 511 or more rows never fits and is decided with verify_certified_rows. Inconsistent
+/// extents or a bitmap wider than 4 bytes take a position whose decision is false.
+pub fn push_certified(
+    batch: &mut CertifiedBatch,
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool;
+
+/// valid[b] is exactly verify_certified_rows for the block at position b under `roster`, up to
+/// the soundness error below; positions not queued are false. combined records that one product
+/// accepted every queued block.
+#[derive(Copy)]
+pub struct CertifiedDecisions {
+    pub combined: bool,
+    pub valid: [bool; 64],
+}
+
+/// Decide every queued block under one roster. The batch root is SHA-256("iroha/bls/
+/// certified-batch/v1" || be32(blocks) || root_0 || ...), where root_b is block b's
+/// verify_certified_rows transcript root (it covers the roster commitment, the seat, every
+/// statement digest and signature, and the certificate's bitmap, digest and signature). Statement
+/// i of block b (i = count for its certificate) gets the weight r = the first 128 bits of
+/// SHA-256("iroha/bls/certified-batch-weight/v1" || batch root || be32(2048 b + i)). The check is
+/// one product with one pair per proposing seat, one per distinct signer bitmap and one for the
+/// signatures:
+///   prod_seat e(PK_seat, clear(sum r Q)) prod_bitmap e(APK, clear(sum r Q_c)) = e(g1, sum r s),
+/// each signature admitted (canonical, nonidentity, prime subgroup) before any sum. Writing every
+/// statement's and certificate's d = s - [sk]H(m), a subgroup element, the product holds exactly
+/// when sum r d = 0; if some d is nonzero, at most one value of its weight satisfies this, so an
+/// invalid block is accepted with probability at most 2^-128 per batch transcript (random-oracle
+/// model). If the product fails or cannot be formed (a refused position, a seat outside the
+/// roster, an invalid bitmap, an inadmissible signature, a zero weight, an identity sum), every
+/// block is decided on its own with verify_certified_rows, so a rejection never rests on the
+/// batch weights and the first refused position is exactly the first block whose separate
+/// decision is false.
+pub fn decide_certified(batch: &CertifiedBatch, roster: &DecodedRoster) -> CertifiedDecisions;

@@ -17,6 +17,10 @@ path = "pairs/reference.rs"
 name = "same-key-reference"
 path = "same_key/reference.rs"
 
+[[bin]]
+name = "certified-rows-reference"
+path = "certified_rows/reference.rs"
+
 [dependencies]
 blst = "=0.3.17"
 

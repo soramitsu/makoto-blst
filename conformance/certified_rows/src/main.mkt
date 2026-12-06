@@ -1,0 +1,280 @@
+fn fill(out: &mut [u8], at: usize, used: usize) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        out[at + i] = match read_byte() {
+            Some(b) => b,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn separate(
+    roster: &bls_min_pk::DecodedRoster,
+    keys: &[u8],
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    count: usize,
+    bitmap: &[u8],
+    used: usize,
+    digest: &[u8; 32],
+    signature: &[u8; 96],
+) -> bool {
+    if !bls_min_pk::verify_selected(&roster, &bitmap, used, &digest, &signature) {
+        return false;
+    }
+    let mut key = [0u8; 48];
+    let mut j: usize = 0;
+    while j < 48
+        decreases 48 - j
+    {
+        key[j] = keys[48 * seat + j];
+        j += 1;
+    }
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut row = [0u8; 32];
+        let mut sig = [0u8; 96];
+        j = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            row[j] = digests[32 * i + j];
+            j += 1;
+        }
+        j = 0;
+        while j < 96
+            decreases 96 - j
+        {
+            sig[j] = signatures[96 * i + j];
+            j += 1;
+        }
+        if !bls_min_pk::verify_aggregate(&key, 48, &row, &sig) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Decide the pending batch and print, for each of its cases, the verify_certified_rows decision, the
+// separate decision and the batch decision.
+fn flush(
+    batch: &bls_min_pk::CertifiedBatch,
+    roster: &bls_min_pk::DecodedRoster,
+    admitted: bool,
+    single: &[u8],
+    pending: usize,
+)
+    uses io
+{
+    let decisions = bls_min_pk::decide_certified(&batch, &roster);
+    let mut i: usize = 0;
+    while i < pending
+        decreases pending - i
+    {
+        print_uint(single[2 * i] as u64);
+        print_uint(single[2 * i + 1] as u64);
+        print_uint(if admitted && decisions.valid[i] { 1 } else { 0 });
+        println();
+        i += 1;
+    }
+}
+
+// Read the cases of reference.rs --emit and print, for each, the decision of
+// verify_certified_rows, then the decision of verify_selected and every row verified with
+// verify_aggregate, then the decision of decide_certified over the case's batch: consecutive cases
+// with the same group byte, which share a roster. A roster key that push_key refuses makes every
+// decision false.
+fn main() -> u8
+    uses io
+{
+    let mut digests = [0u8; 9600];
+    let mut signatures = [0u8; 28800];
+    let mut keys = [0u8; 1488];
+    let mut group_keys = [0u8; 1488];
+    let mut group_seats: usize = 0;
+    let mut group: usize = 256;
+    let mut group_admitted = true;
+    let mut group_roster = bls_min_pk::empty_roster();
+    let mut batch = bls_min_pk::new_certified_batch();
+    let mut single = [0u8; 128];
+    let mut pending: usize = 0;
+    let mut round: usize = 0;
+    while round < 65535
+        decreases 65535 - round
+    {
+        let mut head = [0u8; 6];
+        let started = fill(&mut head, 0, 2);
+        if !started {
+            return 1;
+        }
+        let count = (head[0] as usize) | ((head[1] as usize) << 8);
+        if count == 0 {
+            flush(&batch, &group_roster, group_admitted, &single, pending);
+            return 0;
+        }
+        let described = fill(&mut head, 2, 4);
+        if !described {
+            return 1;
+        }
+        let seats = head[5] as usize;
+        if count > 300 || seats > 31 {
+            return 2;
+        }
+        let read_keys = fill(&mut keys, 0, 48 * seats);
+        let mut fixed = [0u8; 134];
+        let read_fixed = fill(&mut fixed, 0, 134);
+        if !read_keys || !read_fixed {
+            return 1;
+        }
+        let seat = fixed[0] as usize;
+        let used = fixed[1] as usize;
+        let mut bitmap = [0u8; 4];
+        let mut digest = [0u8; 32];
+        let mut signature = [0u8; 96];
+        let mut j: usize = 0;
+        while j < 96
+            decreases 96 - j
+        {
+            if j < 4 {
+                bitmap[j] = fixed[2 + j];
+            }
+            if j < 32 {
+                digest[j] = fixed[6 + j];
+            }
+            signature[j] = fixed[38 + j];
+            j += 1;
+        }
+        let mut i: usize = 0;
+        while i < count
+            decreases count - i
+        {
+            let mut row = [0u8; 128];
+            let read = fill(&mut row, 0, 128);
+            if !read {
+                return 1;
+            }
+            j = 0;
+            while j < 96
+                decreases 96 - j
+            {
+                if j < 32 {
+                    digests[32 * i + j] = row[j];
+                }
+                signatures[96 * i + j] = row[32 + j];
+                j += 1;
+            }
+            i += 1;
+        }
+        let mut roster = bls_min_pk::empty_roster();
+        let mut admitted = true;
+        i = 0;
+        while i < seats
+            decreases seats - i
+        {
+            let mut key = [0u8; 48];
+            j = 0;
+            while j < 48
+                decreases 48 - j
+            {
+                key[j] = keys[48 * i + j];
+                j += 1;
+            }
+            let pushed = bls_min_pk::push_key(&mut roster, &key);
+            if !pushed {
+                admitted = false;
+            }
+            i += 1;
+        }
+        let batched = admitted
+            && bls_min_pk::verify_certified_rows(
+                &roster,
+                seat,
+                &digests,
+                &signatures,
+                0,
+                count,
+                &bitmap,
+                used,
+                &digest,
+                &signature,
+            );
+        let alone = admitted
+            && seat < seats
+            && separate(
+                &roster,
+                &keys,
+                seat,
+                &digests,
+                &signatures,
+                count,
+                &bitmap,
+                used,
+                &digest,
+                &signature,
+            );
+        let joins = head[4] as usize == group
+            && pending < 64
+            && bls_min_pk::certified_room(&batch, count + 1);
+        if joins {
+            if seats != group_seats {
+                return 3;
+            }
+            i = 0;
+            while i < 48 * seats
+                decreases 48 * seats - i
+            {
+                if keys[i] != group_keys[i] {
+                    return 3;
+                }
+                i += 1;
+            }
+        } else {
+            flush(&batch, &group_roster, group_admitted, &single, pending);
+            batch = bls_min_pk::new_certified_batch();
+            pending = 0;
+            group = head[4] as usize;
+            group_seats = seats;
+            group_admitted = admitted;
+            i = 0;
+            while i < 48 * seats
+                decreases 48 * seats - i
+            {
+                group_keys[i] = keys[i];
+                i += 1;
+            }
+            group_roster = roster;
+        }
+        let queued = bls_min_pk::push_certified(
+            &mut batch,
+            seat,
+            &digests,
+            &signatures,
+            0,
+            count,
+            &bitmap,
+            used,
+            &digest,
+            &signature,
+        );
+        if !queued {
+            return 4;
+        }
+        single[2 * pending] = if batched { 1 } else { 0 };
+        single[2 * pending + 1] = if alone { 1 } else { 0 };
+        pending += 1;
+        round += 1;
+    }
+    0
+}
